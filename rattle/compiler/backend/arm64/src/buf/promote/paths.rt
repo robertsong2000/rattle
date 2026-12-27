@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Sparse liveness on the local branch graph. A slot is live on the paths
+//! from a defining store to its uses, not throughout the enclosing loop.
+use super::{Slot, index, spill};
+use crate::arm64::*;
+
+#[derive(Drop)]
+struct Region {
+    pcs: Vec<usize>,
+    uses: Vec<usize>,
+}
+
+#[partial]
+pub(super) fn allocate(
+    slots: &mut [Slot], accesses: &[Option<(u64, bool, u32)>],
+    incoming: &[(usize, usize)], stops: &[bool], wide: bool,
+    calls: &[usize], setup: &[(usize, usize)], busy: u32,
+    args_end: usize, frame: u64, spills: &mut Vec<(usize, u32, u32)>,
+) -> Option<u32> {
+    let mut regions = Vec::new();
+    for _ in 0..slots.len() {
+        regions.push(Region { pcs: Vec::new(), uses: Vec::new() });
+    }
+    let mut pred = vec![usize::MAX; accesses.len()];
+    for (j, &(dest, _)) in incoming.iter().enumerate() {
+        if let Some(p) = pred.get_mut(dest) { *p = (*p).min(j); }
+    }
+    for (pc, &access) in accesses.iter().enumerate() {
+        if let Some((depth, load, _)) = access {
+            if let Some(region) = regions.get_mut(index(depth)) {
+                if load { region.uses.push(pc); } else { region.pcs.push(pc); }
+            }
+        }
+    }
+    let mut visited = vec![usize::MAX; accesses.len()];
+    let mut work = Vec::new();
+    let mut dead = Vec::new();
+    let mut order = Vec::new();
+    let mut budget = accesses.len().saturating_mul(96);
+    for (i, region) in regions.iter_mut().enumerate() {
+        let s = *slots.get(i)?;
+        let writes = region.pcs.len();
+        if s.first == usize::MAX || s.ineligible || s.owner == 0 || slots.get(s.owner)?.escapes { continue; }
+        if s.reads == 0 { dead.push(i); continue; }
+        for &pc in &region.pcs { *visited.get_mut(pc)? = i; }
+        for &pc in &region.uses { work.push(pc); }
+        while let Some(pc) = work.pop() {
+            if *visited.get(pc)? == i { continue; }
+            if budget == 0 { return None; }
+            budget = budget.wrapping_sub(1);
+            *visited.get_mut(pc)? = i;
+            region.pcs.push(pc);
+            if pc != 0 && !*stops.get(pc.wrapping_sub(1))? { work.push(pc.wrapping_sub(1)); }
+            let j = *pred.get(pc)?;
+            if j != usize::MAX {
+                for &(dest, source) in incoming.iter().skip(j) {
+                    if dest != pc { break; }
+                    work.push(source);
+                }
+            }
+        }
+        // Loop-carried state and frequently redefined slots incur
+        // reloads on every iteration. Cap the lifetime penalty for these.
+        let limit = if s.reads >= 3 { 64 } else { 160 };
+        let span = region.pcs.len().max(10).min(limit);
+        let score = s.reads.wrapping_add(writes).wrapping_mul(4096).checked_div(span)?;
+        order.push((usize::MAX.wrapping_sub(score), i));
+    }
+    order.sort_unstable();
+    let mut taken = vec![0u32; accesses.len()];
+    let mut call = vec![false; accesses.len()];
+    for &pc in calls { *call.get_mut(pc)? = true; }
+    let args = 0x3cu32;
+    for t in taken.iter_mut().take(args_end) { *t |= args; }
+    for &(start, end) in setup {
+        for pc in start..end { *taken.get_mut(pc)? |= args; }
+    }
+    // Prefer the same physical register on each end of an ordinary
+    // frame copy. This is only a hint, interference still takes priority.
+    let mut hint = vec![0u32;slots.len()];
+    let mut copies = vec![Vec::<usize>::new();slots.len()];
+    for (pc, &op) in accesses.iter().enumerate().skip(1) {
+        let Some((dest,false,w)) = op else { continue; };
+        if let Some(Some((src,true,width))) = accesses.get(pc.wrapping_sub(1)) {
+            if *width == w {
+                copies.get_mut(index(dest))?.push(index(*src));
+                copies.get_mut(index(*src))?.push(index(dest));
+            }
+        }
+    }
+    let mut used = 0;
+    let mut chosen = Vec::new();
+    for &(_, i) in &order {
+        let region = regions.get(i)?;
+        let mut slot = *slots.get(i)?;
+        let mut blocked = busy & 0x1_f03c;
+        if wide { blocked |= 0xc0; }
+        if !slot.local && (busy & 0x100 != 0 || slot.first < args_end) { blocked |= 0x100; }
+        let mut across = false;
+        for &pc in &region.pcs {
+            blocked |= *taken.get(pc)?;
+            across |= *call.get(pc)?;
+        }
+        if across {
+            blocked |= args | 0x1_4100;
+            if spill(frame, i, slot, false).is_none() { blocked |= 0x3ffff; }
+        }
+        let mut reg = 0;
+        let preferred = *hint.get(i)? & !blocked;
+        if preferred != 0 { blocked |= !preferred; }
+        let choices = [X17,X8,X6,X7,X13,X14,X12,X16,X5,X4,X3,X2,X19,X20,X21,X22,X23,X24,X25,X15];
+        for j in 0usize..20 {
+            let r = *choices.get(if across { j.wrapping_add(12) % 20 } else { j })?;
+            if blocked & (1u32 << (r & 31)) == 0 { reg = r; break; }
+        }
+        if reg == 0 { continue; }
+        for &other in copies.get(i)? {
+            if let Some(x) = hint.get_mut(other) { *x |= 1u32 << (reg & 31); }
+        }
+        slot.reg = reg;
+        used = used.max(reg.saturating_sub(18));
+        chosen.push((i, reg));
+        for &pc in &region.pcs {
+            *taken.get_mut(pc)? |= 1u32 << (reg & 31);
+            if reg < X19 && *call.get(pc)? {
+                spills.push((pc, spill(frame, i, slot, false)?, spill(frame, i, slot, true)?));
+            }
+        }
+    }
+    for &i in &dead { slots.get_mut(i)?.reg = XZR; }
+    for &(i, reg) in &chosen { slots.get_mut(i)?.reg = reg; }
+    Some(used)
+}

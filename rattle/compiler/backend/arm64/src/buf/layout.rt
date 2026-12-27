@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: Apache-2.0
+use super::{BranchKind, CodeBuf};
+use crate::arm64::*;
+
+impl CodeBuf {
+    // Move short, terminal return paths out of the middle of loops. The
+    // single-predecessor continuation becomes a normal fallthrough block,
+    // so copy propagation can see across the former join.
+    #[partial]
+    pub fn outline_returns(&mut self) {
+        let n = self.words.len();
+        if n >= 250000 || self.words.last().copied() != Some(RET)
+            || self.patches.iter().any(|p| matches!(p.kind,BranchKind::Adr(_))) { return; }
+        let mut cold = vec![false;n];
+        let mut skip = vec![false;n];
+        let mut starts = vec![0usize;n];
+        for p in &self.patches {
+            if let Some(Some(d)) = self.labels.get(p.label) {
+                if let Some(x) = starts.get_mut(*d) { *x = x.wrapping_add(1); }
+            }
+        }
+        let mut changed = false;
+        for (k, p) in self.patches.iter().enumerate() {
+            if !matches!(p.kind,BranchKind::B) || starts.get(p.word_idx).copied() != Some(0) { continue; }
+            let Some(Some(end)) = self.labels.get(p.label).copied() else { continue; };
+            let start = p.word_idx.wrapping_add(1);
+            if end <= start || end > start.wrapping_add(48) || end >= n || starts.get(end).copied() != Some(1)
+                || self.words.get(end.wrapping_sub(1)).copied() != Some(RET)
+                || self.patches.get(k.wrapping_add(1)).map(|q| q.word_idx < end).unwrap_or(false)
+                || self.fixups.iter().any(|f| f.word_idx.wrapping_add(1) >= start && f.word_idx < end) { continue; }
+            for i in start..end {
+                if let Some(x) = cold.get_mut(i) { *x = true; }
+            }
+            if let Some(x) = skip.get_mut(p.word_idx) { *x = true; }
+            changed = true;
+        }
+        if !changed { return; }
+        let mut now = vec![0usize;n.wrapping_add(1)];
+        let mut out = Vec::new();
+        for pass in [false,true] {
+            for (i,&w) in self.words.iter().enumerate() {
+                if cold.get(i).copied() != Some(pass) { continue; }
+                if let Some(x) = now.get_mut(i) { *x = out.len(); }
+                if !skip.get(i).copied().unwrap_or(false) { out.push(w); }
+            }
+        }
+        if let Some(x) = now.get_mut(n) { *x = out.len(); }
+        let mut kept = Vec::new();
+        for &p in &self.patches {
+            if skip.get(p.word_idx).copied().unwrap_or(false) {
+                if let Some(x) = self.labels.get_mut(p.label) { *x = None; }
+            } else { kept.push(p); }
+        }
+        self.patches = kept;
+        self.reindex(&now);
+        self.words = out;
+    }
+}

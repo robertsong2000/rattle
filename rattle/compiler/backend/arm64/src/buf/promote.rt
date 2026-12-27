@@ -4,6 +4,8 @@
 // on the emitter's own instructions before local and image relocations are set.
 use crate::arm64::*;
 use super::CodeBuf;
+mod paths;
+mod prune;
 
 #[derive(Clone, Copy)]
 struct Slot {
@@ -47,8 +49,8 @@ fn index(depth: u64) -> usize {
 fn slots_of(frame: u64, ranges: &[(u64, u64)], escaped: &[u64]) -> Vec<Slot> {
     let mut slots = vec![empty(); index(frame).wrapping_add(1)];
     for &(depth, size) in ranges {
-        // A home may consist of multiple eight-byte lanes. Exclude larger
-        // copies because the emitter addresses them indirectly via X10/X11.
+        // A home may consist of multiple eight-byte lanes. Directly addressed
+        // fields only. Loop copies mark their FP-derived bases as escaped.
         if size > 0 && size <= 64 {
             let mut i = 0;
             while i < size {
@@ -219,6 +221,7 @@ impl CodeBuf {
     #[partial]
     pub fn promote(&mut self, entry: usize, args_end: usize, ranges: &[(u64, u64)]) {
         if self.variable_sp || self.frame > 1048576 || ranges.is_empty() { return; }
+        self.simplify_edges(args_end);
         let mut slots = slots_of(self.frame, ranges, &self.escaped);
         let mut split = vec![false; self.words.len().wrapping_add(1)];
         let mut loops: Vec<(usize, usize)> = Vec::new();
@@ -321,17 +324,37 @@ impl CodeBuf {
             if w & 0x3a40_0000 == 0x2840_0000 { busy |= 1u32 << ((w >> 10) & 31); }
         }
         calls.sort_unstable();
-        let used = assign(&mut slots, &joined, &incoming, wide, &calls, &self.preparing, busy, args_end, self.frame);
         let mut spills: Vec<(usize, u32, u32)> = Vec::new();
-        for (i, &slot) in slots.iter().enumerate() {
-            if slot.reg == 0 || slot.reg >= X19 { continue; }
-            for &pc in calls.iter().skip(calls.partition_point(|&pc| pc < slot.first)) {
-                if pc > slot.last { break; }
-                if let (Some(save), Some(restore)) = (spill(self.frame, i, slot, false), spill(self.frame, i, slot, true)) {
-                    spills.push((pc, save, restore));
+        let mut exact = None;
+        if !joined.is_empty() && self.words.len() < 65536 {
+            let mut stops: Vec<bool> = self.words.iter().map(|&w| w == RET).collect();
+            let mut simple = true;
+            for p in &self.patches {
+                match p.kind {
+                    super::BranchKind::B => if let Some(b) = stops.get_mut(p.word_idx) { *b = true; },
+                    super::BranchKind::Adr(_) => simple = false,
+                    _ => {},
                 }
             }
+            if simple {
+                exact = paths::allocate(&mut slots, &accesses, &incoming, &stops, wide,
+                    &calls, &self.preparing, busy, args_end, self.frame, &mut spills);
+            }
         }
+        let used = if let Some(n) = exact { n } else {
+            spills.clear();
+            let used = assign(&mut slots, &joined, &incoming, wide, &calls, &self.preparing, busy, args_end, self.frame);
+            for (i, &slot) in slots.iter().enumerate() {
+                if slot.reg == 0 || slot.reg >= X19 { continue; }
+                for &pc in calls.iter().skip(calls.partition_point(|&pc| pc < slot.first)) {
+                    if pc > slot.last { break; }
+                    if let (Some(save), Some(restore)) = (spill(self.frame, i, slot, false), spill(self.frame, i, slot, true)) {
+                        spills.push((pc, save, restore));
+                    }
+                }
+            }
+            used
+        };
         spills.sort_unstable_by_key(|s| s.0);
         let mut at = 0usize;
         let mut skip = vec![false; self.words.len()];

@@ -8,6 +8,8 @@ use crate::arm64::*;
 mod copies;
 mod promote;
 mod rows;
+mod maps;
+mod layout;
 
 /// A symbolic item in the linked Mach-O image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -110,6 +112,8 @@ pub struct CodeBuf {
     after_label: usize,
     // Frame addresses materialized by the emitter may be used indirectly.
     escaped: Vec<u64>,
+    // (defining instruction, depth) of fresh scoped MIR storage.
+    pub scoped: Vec<(usize,u64)>,
     pub preparing: Vec<(usize, usize)>,
     variable_sp: bool,
     // Direct stack traffic using a scratch address, not an escaped pointer.
@@ -129,6 +133,7 @@ impl CodeBuf {
             frame: 0,
             after_label: 0,
             escaped: Vec::new(),
+            scoped: Vec::new(),
             preparing: Vec::new(),
             variable_sp: false,
             far: Vec::new(),

@@ -2616,6 +2616,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             self.b.load_imm(X10, !al.wrapping_sub(1));
             self.b.emit(and_reg(X9, X9, X10));
         } else {
+            if next_depth < 4096 { self.b.scoped.push((self.b.words.len(),next_depth)); }
             self.b.sub_const(X9, FP, next_depth);
         }
         self.store_word(ptr_local, X9);
@@ -3224,8 +3225,10 @@ fn compile_body(
     if ctx.next_opening == 0 {
         let ranges: Vec<(u64, u64)> = ctx.homes.iter().map(|h| (h.depth, h.size)).collect();
         ctx.b.promote(entry, args_end, &ranges);
+        ctx.b.outline_returns();
     }
     ctx.b.simplify_copies();
+    ctx.b.vectorize_map();
     ctx.b.vectorize_rows();
     ctx.b.resolve_labels();
     Ok(ctx.b)

@@ -18,6 +18,10 @@ const COPY: u32 = 16;
 const NO_GPR: u32 = 32;
 
 fn fields(w: u32) -> u32 {
+    if matches!(w & 0xffc0_0000,0xb240_0000 | 0xd240_0000) { return DEST | LEFT; }
+    if w & 0x3fa0_ec00 == 0x3820_6800 {
+        return LEFT | RIGHT | (if w & 0x0040_0000 != 0 { DEST } else { DATA });
+    }
     if w & 0xffff_fc00 == clz(0, 0) || w & 0xffff_fc00 == rbit(0, 0) { return DEST | LEFT; }
     if w & 0xffc0_0000 == 0x9240_0000 { return DEST | LEFT; }
     if w & 0xffe0_ffe0 == mov_reg(0, 0) { return DEST | RIGHT | COPY; }
@@ -68,6 +72,7 @@ fn known_bits(regs: &[Value], reg: u32, start: usize) -> u32 {
 }
 
 fn result_bits(w: u32, regs: &[Value], start: usize) -> u32 {
+    if w & 0x3fe0_ec00 == 0x3860_6800 { return 8 << (w >> 30); }
     if w & 0xffe0_ffe0 == mov_reg(0, 0) {
         return known_bits(regs, (w >> 16) & 31, start);
     }
@@ -128,15 +133,30 @@ impl CodeBuf {
         self.copy_pass(false);
         self.copy_pass(false);
         self.copy_pass(true);
+        self.local_memory();
+        self.conditional_moves();
+        self.discard_flags();
+        self.reuse_reads();
+        self.copy_pass(false);
+        self.copy_pass(true);
+        self.discard_flags();
+        self.finish_moves();
     }
 
     #[partial]
     fn copy_pass(&mut self, final_pass: bool) {
         let mut regs = [Value { set: 0, source: XZR, discardable: false, bits: 64 }; 32];
         let mut targets = vec![false; self.words.len()];
-        for label in &self.labels {
-            if let Some(pos) = label {
+        for patch in &self.patches {
+            if let Some(Some(pos)) = self.labels.get(patch.label) {
                 if let Some(flag) = targets.get_mut(*pos) { *flag = true; }
+            }
+        }
+        let mut through = vec![false;self.words.len()];
+        for p in &self.patches {
+            if matches!(p.kind,BranchKind::Flags(_) | BranchKind::Cond(_) | BranchKind::Test(_)
+                | BranchKind::Cbz(_) | BranchKind::Cbnz(_)) {
+                if let Some(x) = through.get_mut(p.word_idx) { *x = true; }
             }
         }
         let mut start = 1usize;
@@ -156,6 +176,12 @@ impl CodeBuf {
                 doubles = doubles.wrapping_add(1);
             }
             let use_of = fields(*word);
+            if through.get(pc).copied().unwrap_or(false) {
+                // The taken edge can still need every preceding copy.
+                // Its fallthrough inherits register identities unchanged.
+                for reg in &mut regs { reg.discardable = false; }
+                continue;
+            }
             if use_of == 0 {
                 start = stamp.wrapping_add(1);
                 continue;
@@ -195,7 +221,7 @@ impl CodeBuf {
     }
 
     #[partial]
-    fn compact(&mut self, remove: &[bool]) {
+    pub(super) fn compact(&mut self, remove: &[bool]) {
         let mut now = Vec::with_capacity(self.words.len().wrapping_add(1));
         let mut out = Vec::with_capacity(self.words.len());
         for (pc, &word) in self.words.iter().enumerate() {
@@ -273,6 +299,11 @@ impl CodeBuf {
 
     #[partial]
     pub(super) fn reindex(&mut self, now: &[usize]) {
+        for (pc,_) in &mut self.scoped {
+            if let (Some(&a),Some(&b)) = (now.get(*pc),now.get(pc.wrapping_add(1))) {
+                *pc = if b == a.wrapping_add(1) { a } else { usize::MAX };
+            }
+        }
         for label in &mut self.labels {
             if let Some(pos) = label { *pos = *now.get(*pos).unwrap_or(pos); }
         }

@@ -17,6 +17,36 @@ fn select(rd: u32, yes: u32, no: u32, code: u32) -> u32 {
 }
 
 impl CodeBuf {
+    // if cond { t = (source + K) as u32 } else { t = 0 }.
+    // The two scratch registers are killed immediately on both paths.
+    fn add_arm(&self, k: usize, entries: &[usize], fixed: &[bool]) -> Option<(usize,u32,u32,u32,u32)> {
+        let br = *self.patches.get(k)?;
+        let code = condition(br.kind)?;
+        let jump = *self.patches.get(k.wrapping_add(1))?;
+        let BranchKind::B = jump.kind else { return None; };
+        let pc = br.word_idx;
+        let alt = pc.wrapping_add(3);
+        let end = alt.wrapping_add(4);
+        if jump.word_idx != pc.wrapping_add(2) || *self.labels.get(br.label)? != Some(alt)
+            || *self.labels.get(jump.label)? != Some(end) { return None; }
+        for i in pc..=end.wrapping_add(1) {
+            if *fixed.get(i)? || (i != pc && *entries.get(i)? != (if i == alt || i == end { 1 } else { 0 })) { return None; }
+        }
+        let a = *self.words.get(pc.wrapping_add(1))?;
+        let t = a & 31;
+        let b = *self.words.get(alt)?;
+        let src = (b >> 16) & 31;
+        let low = *self.words.get(alt.wrapping_add(1))?;
+        let high = *self.words.get(alt.wrapping_add(2))?;
+        if a != movz(t,0,0) || t < 2 || t == XZR || src == X1 || b != mov_reg(X0,src)
+            || low & 0xffe0_001f != movz(X1,0,0) || high & 0xffe0_001f != movk(X1,0,1)
+            || *self.words.get(alt.wrapping_add(3))? != (add_reg(t,X0,X1) & 0x7fff_ffff)
+            || *self.words.get(end)? != ubfm64(X0,t,0,31) { return None; }
+        let y = *self.words.get(end.wrapping_add(1))?;
+        if y & 0xffff_fc1f != ubfm64(X1,0,0,31) || (y >> 5) & 31 == X1 { return None; }
+        Some((end,low,high,add_reg(t,src,X1) & 0x7fff_ffff,select(t,t,XZR,code)))
+    }
+
     fn diamond(&self, k: usize, entries: &[usize], fixed: &[bool]) -> Option<(usize, u32, u32, u32)> {
         let br = *self.patches.get(k)?;
         let code = condition(br.kind)?;
@@ -40,6 +70,14 @@ impl CodeBuf {
         let next = *self.words.get(end)?;
         let d = a & 31;
         let s = (a >> 16) & 31;
+        // Both sides truncate to the same W register. W-CSEL clears
+        // the upper half just like either of the original extensions.
+        let left = (a >> 5) & 31;
+        let right = (b >> 5) & 31;
+        if end == alt.wrapping_add(1) && d != XZR
+            && a == ubfm64(d,left,0,31) && b == ubfm64(d,right,0,31) {
+            return Some((end,select(d,right,left,code) & 0x7fff_ffff,NOP,NOP));
+        }
         if end == alt.wrapping_add(1) && a == mov_reg(d, s) && b == mov_reg(d, (b >> 16) & 31)
             && d != XZR {
             return Some((end, select(d, (b >> 16) & 31, s, code), NOP, NOP));
@@ -95,7 +133,15 @@ impl CodeBuf {
         let mut kept = Vec::with_capacity(self.patches.len());
         let mut k = 0usize;
         while let Some(&br) = self.patches.get(k) {
-            if let Some((end, first, second, third)) = self.diamond(k, &entries, &fixed) {
+            if let Some((end,a,b,c,d)) = self.add_arm(k,&entries,&fixed) {
+                let seq = [a,b,c,d];
+                for i in br.word_idx..end {
+                    if let Some(&op) = seq.get(i.wrapping_sub(br.word_idx)) {
+                        if let Some(w) = self.words.get_mut(i) { *w = op; }
+                    } else if let Some(x) = remove.get_mut(i) { *x = true; }
+                }
+                k = k.wrapping_add(2);
+            } else if let Some((end, first, second, third)) = self.diamond(k, &entries, &fixed) {
                 for i in br.word_idx..end {
                     let insn = match i.wrapping_sub(br.word_idx) {
                         0 => first,
@@ -113,6 +159,50 @@ impl CodeBuf {
             }
         }
         if kept.len() == self.patches.len() { return; }
+        self.patches = kept;
+        self.compact(&remove);
+    }
+}
+
+impl CodeBuf {
+    // A conditional skip over one MOV leaves NZCV untouched. Select
+    // between the prior register and the source without a taken branch.
+    #[partial]
+    pub(super) fn conditional_moves(&mut self) {
+        let mut protected = vec![false;self.words.len()];
+        for p in &self.patches {
+            if let Some(Some(i)) = self.labels.get(p.label) {
+                if let Some(x) = protected.get_mut(*i) { *x = true; }
+            }
+        }
+        for f in &self.fixups {
+            for d in 0..2 {
+                if let Some(x) = protected.get_mut(f.word_idx.wrapping_add(d)) { *x = true; }
+            }
+        }
+        let mut kept = Vec::new();
+        for &p in &self.patches {
+            let next = p.word_idx.wrapping_add(1);
+            if self.labels.get(p.label).copied().flatten() == Some(next.wrapping_add(1))
+                && !protected.get(next).copied().unwrap_or(true) {
+                if let (Some(code),Some(w)) = (condition(p.kind),self.words.get_mut(next)) {
+                    let d = *w & 31;
+                    let r = (*w >> 16) & 31;
+                    if d != XZR && (*w == mov_reg(d,r) || *w == movz(d,0,0)) {
+                        *w = select(d,d,if *w == movz(d,0,0) { XZR } else { r },code);
+                        continue;
+                    }
+                }
+            }
+            kept.push(p);
+        }
+        let mut remove = vec![false;self.words.len()];
+        for p in &self.patches {
+            if let Some(x) = remove.get_mut(p.word_idx) { *x = true; }
+        }
+        for p in &kept {
+            if let Some(x) = remove.get_mut(p.word_idx) { *x = false; }
+        }
         self.patches = kept;
         self.compact(&remove);
     }

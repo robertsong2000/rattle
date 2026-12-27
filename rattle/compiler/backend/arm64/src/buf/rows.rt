@@ -65,11 +65,14 @@ impl<'a> Reader<'a> {
         self.take(NOP)?;
         let first = self.word()?;
         let base = self.distinct((first >> 5) & 31)?;
-        let byte = self.distinct(first & 31)?;
+        let mut byte = self.distinct(first & 31)?;
         self.take(0x3860_6800 | (index << 16) | (base << 5) | byte)?;
         let mut prefixes = Vec::new();
-        let mut last = self.distinct(self.word()? & 31)?;
-        self.take(mov_reg(last, byte))?;
+        let mut last = byte;
+        if self.word()? == mov_reg(self.word()? & 31,byte) {
+            last = self.distinct(self.word()? & 31)?;
+            self.take(mov_reg(last, byte))?;
+        }
         prefixes.push(last);
         let tmp = self.distinct(self.word()? & 31)?;
         let mut count = 1u32;
@@ -92,6 +95,7 @@ impl<'a> Reader<'a> {
                     }
                 }
             }
+            if count == 1 && last == byte { byte = self.distinct(self.word()? & 31)?; }
             self.take(0x3860_6800 | (tmp << 16) | (base << 5) | byte)?;
             count = count.wrapping_add(1);
             let plus = add_reg(tmp, last, byte);
@@ -151,7 +155,45 @@ impl Rows {
         out.push(fmov_from_gpr(true, 7, a));
         out.push(0x2f08_a4e7); // UXTL V7.8H,V7.8B = 0..7
         out.push(mov_reg(remaining, n));
-        let top = out.len();
+        // Work on both halves of a 16-byte vector for wide rows. Allow
+        // the eight-byte loop below to consume the final short vector.
+        out.push(cmp_imm(n,16));
+        let narrow = out.len();
+        out.push(NOP);
+        out.push(0x4f00_8512); // MOVI V18.8H,#8
+        let wide = out.len();
+        out.push(add_reg(a,self.base,i));
+        let both = 0x4cc0_7002 | (n << 16) | (a << 5);
+        out.push(both);
+        out.push(0x2f08_a440); // UXTL low half
+        out.push(0x6f08_a450); // UXTL2 high half
+        for row in 1..self.count {
+            out.push(both);
+            out.push(if row == 1 { 0x4ea0_1c01 } else { 0x4e60_8421 });
+            out.push(if row == 1 { 0x4eb0_1e11 } else { 0x4e70_8631 });
+            out.push(0x2e22_1000); // UADDW
+            out.push(0x6e22_1210); // UADDW2
+        }
+        out.push(0x4e71_8421); // ADD the two half-vector prefix sums
+        out.push(0x6e60_6803);
+        out.push(0x6e60_6a03);
+        out.push(0x6e60_6824);
+        out.push(0x4e02_0c06 | (remaining << 5));
+        out.push(0x6e67_84c6);
+        out.push(0x2e66_8005);
+        out.push(0x6e66_8005);
+        out.push(0x6e72_84c6); // subtract eight from the right-hand weights
+        out.push(0x2e66_8205);
+        out.push(0x6e66_8205);
+        out.push(add_imm(i,i,16));
+        out.push(sub_imm(remaining,remaining,16));
+        out.push(cmp_imm(remaining,16));
+        out.push(b_cond(Cond::Hi,(wide as i64).wrapping_sub(out.len() as i64)));
+        let offset = out.len().wrapping_sub(narrow);
+        if let Some(w) = out.get_mut(narrow) { *w = b_cond(Cond::Ls,offset as i64); }
+        out.push(cmp_imm(remaining,8));
+        let tail = out.len();
+        out.push(NOP);
         out.push(add_reg(a, self.base, i));
         let load = 0x0cc0_7000 | (n << 16) | (a << 5); // LD1 .8B,[a],n
         out.push(load);
@@ -170,8 +212,8 @@ impl Rows {
         out.push(0x6e66_8005); // UMLAL2
         out.push(add_imm(i, i, 8));
         out.push(sub_imm(remaining, remaining, 8));
-        out.push(cmp_imm(remaining, 8));
-        out.push(b_cond(Cond::Hi, (top as i64).wrapping_sub(out.len() as i64)));
+        let delta = out.len().wrapping_sub(tail);
+        if let Some(w) = out.get_mut(tail) { *w = b_cond(Cond::Ls,delta as i64); }
         for (v, acc) in [(3u32, self.sum), (4, self.above), (5, self.left)] {
             out.push(0x4eb1_b800 | (v << 5)); // ADDV S0,Vn.4S
             out.push(fmov_to_gpr(false, a, 0));

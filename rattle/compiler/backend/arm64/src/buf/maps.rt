@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Vector prefix for a u16 affine difference with two u32 output planes.
+//! Normalize the signed low half to max(0, delta), subtract it from
+//! the first ramp and pack its high half with log bits in the second.
+use super::{BranchKind, CodeBuf};
+use crate::arm64::*;
+
+#[derive(Clone, Copy)]
+struct Map {
+    i: u32, n: u32, bias: u32, input: u32, output: u32,
+    tmp: u32, shift: u32, step: u32, extra: u32, origin: u32, adjust: u32,
+}
+
+impl Map {
+    #[partial]
+    fn emit(self, out: &mut Vec<u32>) {
+        let mut fallback = Vec::new();
+        // The two output planes do not overlap for n <= step. Compare
+        // both unsigned address differences modulo 2^64 to reject all
+        // overlap of the input with either output (including wraparound).
+        out.push(cmp_imm(self.n,4));
+        fallback.push((out.len(),Cond::Ls));
+        out.push(NOP);
+        out.push(movz(X0,self.step,0));
+        out.push(cmp_reg(self.n,X0));
+        fallback.push((out.len(),Cond::Hi));
+        out.push(NOP);
+        for (a,b,size) in [(self.input,self.output,8u32),(self.output,self.input,2)] {
+            out.push(sub_reg(X0,a,b));
+            out.push(movz(X1,self.step.wrapping_mul(size),0));
+            out.push(cmp_reg(X0,X1));
+            fallback.push((out.len(),Cond::Lo));
+            out.push(NOP);
+        }
+        out.push(movz(X0,1,1));
+        out.push(movk(X0,2,2));
+        out.push(movk(X0,3,3));
+        out.push(fmov_from_gpr(true,0,X0));
+        out.push(0x2f10_a400); // UXTL -> 0,1,2,3
+        out.push(movz(X0,self.extra,0));
+        out.push(add_reg(X0,self.bias,X0));
+        out.push(0x4e04_0c01); // DUP V1.4S,W0
+        out.push(0x4ea0_8421);
+        out.push(movz(X0,self.origin,0));
+        out.push(0x4e04_0c02);
+        out.push(0x4ea0_8442);
+        out.push(0x4f00_0424); // MOVI V4.4S,#1
+        out.push(0x4f00_0485); // MOVI V5.4S,#4
+        out.push(movz(X0,self.adjust,0));
+        out.push(0x4e04_0c06); // DUP V6.4S,W0
+        out.push(0x4f00_0407); // zero
+        out.push(mov_reg(X0,self.input));
+        out.push(mov_reg(X1,self.output));
+        out.push(movz(X9,self.step.wrapping_mul(4),0));
+        out.push(add_reg(X9,X1,X9));
+        let top = out.len();
+        out.push(0xfc40_8400); // LDR D0,[X0],#8
+        out.push(0x2f10_a400); // UXTL
+        out.push(0x6ea0_8420); // SUB V0.4S,V1.4S,V0.4S
+        out.push(0x4f30_5400); // SHL #16
+        out.push(0x4f30_0400); // SSHR #16
+        out.push(0x4ea7_6400); // SMAX with zero
+        out.push(0x6ea0_8443); // SUB V3.4S,V2.4S,V0.4S
+        out.push(0x3c81_0423); // STR Q3,[X1],#16
+        out.push(0x4f21_5403); // SHL #1
+        out.push(0x4ea4_8463); // ADD 1
+        out.push(0x4e21_d863); // SCVTF, exact for integers in 1..65535
+        out.push(0x6f00_0463 | (64u32.wrapping_sub(self.shift) << 16)); // USHR
+        out.push(0x6ea6_8463); // SUB adjust
+        out.push(0x4f30_5400); // SHL #16
+        out.push(0x4ea0_1c63); // ORR
+        out.push(0x3c81_0523); // STR Q3,[X9],#16
+        out.push(0x4ea5_8421);
+        out.push(0x4ea5_8442);
+        out.push(add_imm(self.i,self.i,4));
+        out.push(add_imm(self.tmp,self.i,4));
+        out.push(cmp_reg(self.tmp,self.n));
+        out.push(b_cond(Cond::Lo,(top as i64).wrapping_sub(out.len() as i64)));
+        // Leave at least one scalar iteration to reproduce all scratch
+        // registers, S0, final comparison flags and scalar tail accesses.
+        for &(pc,cond) in &fallback {
+            let off = out.len().wrapping_sub(pc);
+            if let Some(w) = out.get_mut(pc) { *w = b_cond(cond,off as i64); }
+        }
+    }
+}
+
+#[partial]
+fn parse(body: &[u32]) -> Option<Map> {
+    // A register coalesced with the true arm may be initialized before
+    // CMP and conditionally cleared instead of selected from X0.
+    let mut normalized = Vec::new();
+    let body = if body.len() == 33 {
+        let t = *body.get(9)? & 31;
+        if *body.get(9)? != mov_reg(t,X0) || *body.get(12)? != csel(t,t,XZR,Cond::Lo) { return None; }
+        for (j,&w) in body.iter().enumerate() {
+            if j == 9 { continue; }
+            normalized.push(if j == 12 { csel(t,XZR,X0,Cond::Hs) } else { w });
+        }
+        normalized.as_slice()
+    } else if body.len() == 31 {
+        // W shifts consume only the low half, so the explicit UXTW may
+        // have disappeared. Normalize that form before comparing the body.
+        let t = *body.get(11)? & 31;
+        let pack = *body.get(16)? & 31;
+        if *body.get(11)? != csel(t,X0,XZR,Cond::Lo)
+            || *body.get(16)? != (0x5310_3c00 | (t << 5) | pack)
+            || *body.get(17)? != ubfm64(X0,t,0,14) { return None; }
+        for (j,&w) in body.iter().enumerate() {
+            if j == 16 { normalized.push(ubfm64(X0,t,0,31)); }
+            normalized.push(match j {
+                11 => csel(t,XZR,X0,Cond::Hs),
+                16 => 0x5310_3c00 | pack,
+                17 => ubfm64(X0,X0,0,14),
+                _ => w,
+            });
+        }
+        normalized.as_slice()
+    } else { body };
+    if body.len() != 32 { return None; }
+    let n = (*body.first()? >> 16) & 31;
+    let i = (*body.get(1)? >> 5) & 31;
+    let bias = (*body.get(3)? >> 5) & 31;
+    let extra = (*body.get(4)? >> 5) & 65535;
+    let input = (*body.get(6)? >> 5) & 31;
+    let tmp = *body.get(11)? & 31;
+    let origin = (*body.get(12)? >> 5) & 65535;
+    let output = (*body.get(15)? >> 5) & 31;
+    let pack = *body.get(17)? & 31;
+    let shift = (*body.get(24)? >> 16) & 63;
+    let adjust = (*body.get(25)? >> 10) & 4095;
+    let step = (*body.get(27)? >> 5) & 65535;
+    if step <= 4 || step > 8191 || shift == 0 || shift >= 32 { return None; }
+    let mut seen = 0u32;
+    for r in [X0,X1,X9,n,i,bias,input,tmp,output,pack] {
+        if r >= FP || seen & (1u32 << r) != 0 { return None; }
+        seen |= 1u32 << r;
+    }
+    // Check the full register dataflow, widths, memory scale, loop
+    // condition, bounds and both stores. Read immediates from the loop.
+    let expected = [
+        mov_reg(X1,n),cmp_reg(i,n),NOP,add_reg(X0,bias,i),
+        movz(X1,extra,0),add_reg(X0,X0,X1),0x7860_7809 | (i<<16) | (input<<5),sub_reg(X0,X0,X9),
+        ubfm64(X0,X0,0,15),movz(X1,32768,0),cmp_reg(X0,X1),csel(tmp,XZR,X0,Cond::Hs),
+        movz(X0,origin,0),add_reg(X0,X0,i),sub_reg(X0,X0,tmp) & 0x7fff_ffff,
+        0xb820_7800 | (i<<16) | (output<<5),ubfm64(X0,tmp,0,31),0x5310_3c00 | pack,
+        ubfm64(X0,X0,0,14),0x531f_7800,0x1100_0400,0x9340_7c00,0x9e22_0000,0x1e26_0000,
+        lsr_imm(X0,X0,shift),sub_imm(X0,X0,adjust) & 0x7fff_ffff,
+        orr_reg(pack,pack,X0) & 0x7fff_ffff,movz(X0,step,0),add_reg(X0,X0,i),
+        0xb820_7800 | (output<<5) | pack,add_imm(i,i,1),NOP,
+    ];
+    for (a,b) in body.iter().zip(expected.iter()) { if a != b { return None; } }
+    Some(Map { i,n,bias,input,output,tmp,shift,step,extra,origin,adjust })
+}
+
+impl CodeBuf {
+    #[partial]
+    pub fn vectorize_map(&mut self) {
+        if self.words.len() >= 250000 || self.fixups.len() > 1 { return; }
+        for (k,exit) in self.patches.iter().enumerate() {
+            let Some(back) = self.patches.get(k.wrapping_add(1)) else { break; };
+            if !matches!(exit.kind, BranchKind::Cond(Cond::Hs) | BranchKind::Flags(2))
+                || !matches!(back.kind,BranchKind::B) { continue; }
+            let start = exit.word_idx.wrapping_sub(2);
+            let end = back.word_idx.wrapping_add(1);
+            if self.labels.get(exit.label).copied().flatten() != Some(end)
+                || self.labels.get(back.label).copied().flatten() != Some(start)
+                || self.fixups.iter().any(|f| f.word_idx.wrapping_add(2) >= start && f.word_idx < end) { continue; }
+            let Some(body) = self.words.get(start..end) else { continue; };
+            let Some(m) = parse(body) else { continue; };
+            if self.words.get(start.wrapping_sub(1)).copied() != Some(movz(m.i,0,0)) { continue; }
+            // V0 is defined in the loop. Reject any other FP/SIMD code.
+            if self.words.iter().enumerate().any(|(pc,&w)| (pc < start || pc >= end)
+                && ((w >> 25) & 7 == 7 || w & 0x0e00_0000 == 0x0c00_0000)) { continue; }
+            let mut now = Vec::new();
+            let mut out = Vec::new();
+            for (pc,&w) in self.words.iter().enumerate() {
+                if pc == start { m.emit(&mut out); }
+                now.push(out.len());
+                out.push(w);
+            }
+            now.push(out.len());
+            self.reindex(&now);
+            self.words = out;
+            break;
+        }
+    }
+}

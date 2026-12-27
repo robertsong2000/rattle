@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: Apache-2.0
+use super::{CodeBuf, access};
+use crate::arm64::*;
+use crate::buf::{BranchKind, BranchPatch};
+
+impl CodeBuf {
+    // Remove only blocks no longer reachable from the function entry.
+    // The raw stream still has all branch labels and call-site metadata.
+    #[partial]
+    fn prune(&mut self, edges: &[Option<BranchPatch>], omit: &[bool]) {
+        let n = self.words.len();
+        let mut reached = vec![false; n];
+        let mut pending = vec![0usize];
+        while let Some(pc) = pending.pop() {
+            let Some(x) = reached.get_mut(pc) else { continue; };
+            if *x { continue; }
+            *x = true;
+            if let Some(Some(br)) = edges.get(pc) {
+                let Some(Some(to)) = self.labels.get(br.label) else { return; };
+                pending.push(*to);
+                if matches!(br.kind, BranchKind::B) { continue; }
+            }
+            pending.push(pc.wrapping_add(1));
+        }
+        let mut map = Vec::new();
+        let mut words = Vec::new();
+        let mut patches = Vec::new();
+        let mut keep = vec![false; self.labels.len()];
+        for (pc, &w) in self.words.iter().enumerate() {
+            map.push(words.len());
+            if !reached.get(pc).copied().unwrap_or(false) || omit.get(pc).copied().unwrap_or(false) { continue; }
+            if let Some(Some(br)) = edges.get(pc) {
+                patches.push(*br);
+                if let Some(x) = keep.get_mut(br.label) { *x = true; }
+            }
+            words.push(w);
+        }
+        map.push(words.len());
+        for (i, label) in self.labels.iter_mut().enumerate() {
+            if !keep.get(i).copied().unwrap_or(true) { *label = None; }
+        }
+        let mut relocs = Vec::new();
+        for &fix in &self.fixups {
+            if reached.get(fix.word_idx).copied().unwrap_or(false) { relocs.push(fix); }
+        }
+        let mut far = Vec::new();
+        for &(end, begin, depth) in &self.far {
+            if reached.get(end).copied().unwrap_or(false) {
+                if let (Some(&e), Some(&b)) = (map.get(end), map.get(begin)) { far.push((e,b,depth)); }
+            }
+        }
+        self.far = far;
+        let mut setup = Vec::new();
+        for &(a,b) in &self.preparing {
+            if let (Some(&start), Some(&end)) = (map.get(a), map.get(b)) {
+                if start < end { setup.push((start,end)); }
+            }
+        }
+        self.preparing = setup;
+        self.words = words;
+        self.fixups = relocs;
+        self.patches = patches;
+        self.reindex(&map);
+    }
+}
+
+impl CodeBuf {
+    // A generated switch reloads its discriminant into X0, then compares
+    // against X9. Both registers and NZCV are scratch at MIR arm entry.
+    // Trace back only over disjoint frame transfers inside a single block.
+    #[partial]
+    fn known_arm(&self, pc: usize, dest: usize, cut: &[bool],
+        edges: &[Option<BranchPatch>]) -> Option<usize> {
+        let load = *self.words.get(dest)?;
+        let (depth, read, size) = access(load,self.frame)?;
+        if !read || load & 31 != X0 || depth & 7 != 0 || size < 2 { return None; }
+        let mut i = pc;
+        let tag = loop {
+            if i == 0 || *cut.get(i)? || pc.wrapping_sub(i) > 48 { return None; }
+            i = i.wrapping_sub(1);
+            let store = *self.words.get(i)?;
+            let (at, is_read, bits) = access(store,self.frame)?;
+            if at & 7 != 0 { return None; }
+            if is_read || at != depth { continue; }
+            if bits != size || *cut.get(i)? { return None; }
+            let init = *self.words.get(i.wrapping_sub(1))?;
+            let imm = (init >> 5) & 65535;
+            if init != movz(store & 31, imm, 0) || store & 31 == XZR { return None; }
+            break imm;
+        };
+        let mut test = dest.wrapping_add(1);
+        for _ in 0..16 {
+            let value = *self.words.get(test)?;
+            if value & 0xffe0_001f != movz(X9,0,0)
+                || *self.words.get(test.wrapping_add(1))? != cmp_reg(X0,X9) { return None; }
+            let br = (*edges.get(test.wrapping_add(2))?)?;
+            if !matches!(br.kind, BranchKind::Cond(Cond::Eq)) { return None; }
+            if (value >> 5) & 65535 == tag { return Some(br.label); }
+            test = test.wrapping_add(3);
+        }
+        None
+    }
+
+    #[partial]
+    pub(super) fn simplify_edges(&mut self, args_end: usize) {
+        if self.patches.is_empty() || self.patches.iter().any(|p| matches!(p.kind, BranchKind::Adr(_))) { return; }
+        let n = self.words.len();
+        let mut cut = vec![false;n];
+        let mut edges = vec![None;n];
+        let mut omit = vec![false;n];
+        for &p in &self.patches {
+            if let Some(e) = edges.get_mut(p.word_idx) { *e = Some(p); }
+            if let Some(Some(dest)) = self.labels.get(p.label) {
+                if let Some(x) = cut.get_mut(*dest) { *x = true; }
+            }
+        }
+        for f in &self.fixups {
+            if let Some(x) = cut.get_mut(f.word_idx) { *x = true; }
+            if let Some(x) = cut.get_mut(f.word_idx.wrapping_add(1)) { *x = true; }
+        }
+        // Evaluate local constants through zero extensions, stores and
+        // CSET. A load, relocation or unknown operation ends the trace.
+        let mut regs = [None::<u64>;32];
+        let mut eq = None;
+        for (pc, &w) in self.words.iter().enumerate().skip(args_end) {
+            if cut.get(pc).copied().unwrap_or(true) { regs = [None;32]; eq = None; }
+            if let Some(Some(mut br)) = edges.get(pc).copied() {
+                if let BranchKind::Test(nonzero) = br.kind {
+                    if let Some(Some(v)) = regs.first() {
+                        if (*v != 0) == nonzero { br.kind = BranchKind::B; }
+                        else {
+                            if let Some(x) = omit.get_mut(pc) { *x = true; }
+                            if let Some(e) = edges.get_mut(pc) { *e = None; }
+                            regs = [None;32]; eq = None;
+                            continue;
+                        }
+                    }
+                }
+                if matches!(br.kind, BranchKind::B) {
+                    if let Some(Some(dest)) = self.labels.get(br.label) {
+                        if let Some(label) = self.known_arm(pc, *dest, &cut, &edges) { br.label = label; }
+                    }
+                }
+                if let Some(e) = edges.get_mut(pc) { *e = Some(br); }
+                regs = [None;32]; eq = None;
+                continue;
+            }
+            let d = w & 31;
+            let a = (w >> 5) & 31;
+            let b = (w >> 16) & 31;
+            let left = regs.get(a as usize).copied().flatten();
+            let right = regs.get(b as usize).copied().flatten();
+            let v = if w & 0xffe0_0000 == movz(0,0,0) {
+                Some(((w >> 5) & 65535) as u64)
+            } else if w == mov_reg(d,b) { right }
+            else if w & 0xffff_0000 == 0xd340_0000 {
+                left.map(|x| x & (u64::MAX >> (63u32.wrapping_sub((w >> 10) & 63))))
+            } else if w == cmp_reg(a,b) {
+                eq = if let (Some(x),Some(y)) = (left,right) { Some(x == y) } else { None };
+                continue;
+            } else if w == cset(d,Cond::Eq) { eq.map(|x| x as u64) }
+            else if w == cset(d,Cond::Ne) { eq.map(|x| (!x) as u64) }
+            else if w & 0x3fc0_0000 == 0x3900_0000 || w & 0x3fe0_0c00 == 0x3800_0000 { continue; }
+            else { regs = [None;32]; eq = None; continue; };
+            if d != XZR {
+                if let Some(x) = regs.get_mut(d as usize) { *x = v; }
+            }
+        }
+        // Bypass chains of unconditional branches, including empty arms.
+        for p in &self.patches {
+            if p.word_idx < args_end { continue; }
+            let Some(Some(mut br)) = edges.get(p.word_idx).copied() else { continue; };
+            for _ in 0..8 {
+                let Some(Some(dest)) = self.labels.get(br.label) else { break; };
+                let Some(Some(next)) = edges.get(*dest) else { break; };
+                if !matches!(next.kind, BranchKind::B) || p.word_idx.abs_diff(*dest) >= 262144 { break; }
+                let Some(Some(end)) = self.labels.get(next.label) else { break; };
+                if p.word_idx.abs_diff(*end) >= 262144 { break; }
+                br.label = next.label;
+            }
+            if let Some(e) = edges.get_mut(p.word_idx) { *e = Some(br); }
+        }
+        self.prune(&edges,&omit);
+        // Once dead arms are gone, jumps into the very next instruction
+        // are pure fallthrough. Do this before building the liveness graph.
+        let mut edges = vec![None;self.words.len()];
+        let mut omit = vec![false;self.words.len()];
+        for &br in &self.patches {
+            if br.word_idx >= args_end && matches!(br.kind,BranchKind::B)
+                && self.labels.get(br.label).copied().flatten() == Some(br.word_idx.wrapping_add(1)) {
+                if let Some(x) = omit.get_mut(br.word_idx) { *x = true; }
+            } else if let Some(e) = edges.get_mut(br.word_idx) { *e = Some(br); }
+        }
+        self.prune(&edges,&omit);
+    }
+}
