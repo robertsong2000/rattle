@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Unroll a counted table-update loop. The stream load may be unaligned.
+//! Keep the input load, table read and both halfword stores in program
+//! order across iterations, even if the input and tables alias.
+use super::{BranchKind,CodeBuf};
+use crate::arm64::*;
+
+#[derive(Clone,Copy)]
+struct Update {
+    i:u32, n:u32, offset:u32, input:u32, factor:u32, shift:u32,
+    table:u32, dst:u32, key:u32, val:u32,
+}
+#[partial]
+fn update(body: &[u32]) -> Option<Update> {
+    if body.len() != 16 { return None; }
+    let i = (*body.first()? >> 5) & 31;
+    let n = (*body.first()? >> 16) & 31;
+    let offset = (*body.get(2)? >> 5) & 31;
+    let input = (*body.get(3)? >> 5) & 31;
+    let key = *body.get(4)? & 31;
+    let factor = (*body.get(7)? >> 16) & 31;
+    let shift = (*body.get(8)? >> 16) & 31;
+    let table = (*body.get(10)? >> 5) & 31;
+    let val = *body.get(10)? & 31;
+    let dst = (*body.get(11)? >> 5) & 31;
+    let mut seen = 1u32;
+    for r in [i,n,offset,input,key,factor,shift,table,val,dst] {
+        if r >= FP || seen & (1u32<<r) != 0 { return None; }
+        seen |= 1u32<<r;
+    }
+    let seq = [
+        cmp_reg(i,n),NOP,add_reg(X0,offset,i),add_reg(X0,input,X0),mov_reg(key,X0),
+        ldr_uoff(Width::B32,X0,X0,0),ldr_uoff(Width::B64,X0,key,0),
+        mul(X0,X0,factor),lsrv(X0,X0,shift),mov_reg(key,X0),
+        0x7860_7800 | (table<<5) | val,
+        0x7820_7800 | (i<<16) | (dst<<5) | val,
+        add_reg(X0,offset,i),0x7820_7800 | (key<<16) | (table<<5),
+        add_imm(i,i,1),NOP,
+    ];
+    if body.iter().zip(seq.iter()).any(|(x,y)| x != y) { return None; }
+    Some(Update {i,n,offset,input,factor,shift,table,dst,key,val})
+}
+impl Update {
+    #[partial]
+    fn prefix(self,out:&mut Vec<u32>) {
+        // At least one original iteration must remain to define all
+        // temporaries and flags. Check for underflow before subtracting.
+        let start = out.len();
+        out.push(cmp_reg(self.i,self.n));
+        out.push(NOP);
+        let top = out.len();
+        out.push(sub_reg(X0,self.n,self.i));
+        out.push(cmp_imm(X0,4));
+        out.push(NOP);
+        for _ in 0..4 {
+            out.push(add_reg(X0,self.offset,self.i));
+            out.push(0xf860_6800 | (self.input<<5) | self.key);
+            out.push(mul(self.key,self.key,self.factor));
+            out.push(lsrv(self.key,self.key,self.shift));
+            out.push(0x7860_7800 | (self.key<<16) | (self.table<<5) | self.val);
+            out.push(0x7820_7800 | (self.i<<16) | (self.dst<<5) | self.val);
+            out.push(0x7820_7800 | (self.key<<16) | (self.table<<5));
+            out.push(add_imm(self.i,self.i,1));
+        }
+        out.push(b_rel((top as i64).wrapping_sub(out.len() as i64)));
+        for (at,cond) in [(start.wrapping_add(1),Cond::Hs),(top.wrapping_add(2),Cond::Ls)] {
+            let dist = out.len().wrapping_sub(at);
+            if let Some(x) = out.get_mut(at) { *x = b_cond(cond,dist as i64); }
+        }
+    }
+}
+impl CodeBuf {
+    #[partial]
+    pub fn pipeline_updates(&mut self) {
+        if self.words.len() > 4096 || self.variable_sp { return; }
+        for (k,exit) in self.patches.iter().enumerate() {
+            let Some(back) = self.patches.get(k.wrapping_add(1)) else { break; };
+            if !matches!(exit.kind, BranchKind::Cond(Cond::Hs) | BranchKind::Flags(2))
+                || !matches!(back.kind,BranchKind::B) { continue; }
+            let start = exit.word_idx.wrapping_sub(1);
+            let end = back.word_idx.wrapping_add(1);
+            if self.labels.get(exit.label).copied().flatten() != Some(end)
+                || self.labels.get(back.label).copied().flatten() != Some(start)
+                || self.fixups.iter().any(|f| f.word_idx.wrapping_add(2) >= start && f.word_idx < end) { continue; }
+            let Some(body) = self.words.get(start..end) else { continue; };
+            let Some(plan) = update(body) else { continue; };
+            let mut now = Vec::new();
+            let mut out = Vec::new();
+            for (pc,&w) in self.words.iter().enumerate() {
+                if pc == start { plan.prefix(&mut out); }
+                now.push(out.len());
+                out.push(w);
+            }
+            now.push(out.len());
+            self.reindex(&now);
+            self.words = out;
+            break;
+        }
+    }
+}
+
+// Combine sums of neighboring table entries. The second pair of indices
+// must each be exactly one less than the first pair. Reuse the four
+// existing outputs, including the original final values of both loads.
+#[partial]
+fn neighbors(body: &[u32]) -> Option<[u32;9]> {
+    let a = (*body.first()? >> 5) & 31;
+    let b = (*body.get(1)? >> 16) & 31;
+    let base = (*body.get(2)? >> 5) & 31;
+    let x = *body.get(2)? & 31;
+    let y = *body.get(4)? & 31;
+    let sum = *body.get(5)? & 31;
+    let mut used = 1u32;
+    for r in [a,b,base,x,y,sum] {
+        if r >= FP || used & (1u32<<r) != 0 { return None; }
+        used |= 1u32<<r;
+    }
+    let k = (*body.first()? >> 10) & 4095;
+    let m = (*body.get(3)? >> 10) & 4095;
+    if m == 0 { return None; }
+    let load = 0xf860_7800 | (base<<5);
+    let seq = [
+        add_imm(X0,a,k),add_reg(X0,X0,b),load|x,add_imm(X0,b,m),load|y,add_reg(sum,x,y),
+        add_imm(X0,a,k),add_reg(X0,X0,b),sub_imm(X0,X0,1),load|x,
+        add_imm(X0,b,m.wrapping_sub(1)),load|y,add_reg(X0,x,y),
+    ];
+    if body.iter().zip(seq.iter()).any(|(u,v)| u != v) { return None; }
+    let addr = add_reg(X0,base,X0) | (3<<10);
+    Some([add_imm(X0,a,k),add_reg(X0,X0,b),addr,ldp_off(x,sum,X0,-1),
+        add_imm(X0,b,m),addr,ldp_off(y,X0,X0,-1),add_reg(sum,sum,X0),add_reg(X0,x,y)])
+}
+impl CodeBuf {
+    #[partial]
+    pub fn load_neighbors(&mut self) {
+        let mut cut = vec![false;self.words.len()];
+        for p in &self.patches {
+            if let Some(Some(dest)) = self.labels.get(p.label) {
+                if let Some(v) = cut.get_mut(*dest) { *v = true; }
+            }
+            if let Some(v) = cut.get_mut(p.word_idx) { *v = true; }
+        }
+        for f in &self.fixups {
+            for off in 0..2 {
+                if let Some(v) = cut.get_mut(f.word_idx.wrapping_add(off)) { *v = true; }
+            }
+        }
+        let mut remove = vec![false;self.words.len()];
+        let mut i = 0usize;
+        while i.wrapping_add(13) <= self.words.len() {
+            let start = i;
+            i = i.wrapping_add(1);
+            let end = start.wrapping_add(13);
+            if self.words.get(start).copied().unwrap_or(0) & 0xffc0_001f != add_imm(X0,0,0)
+                || (i..end).any(|j| cut.get(j).copied().unwrap_or(true))
+                || self.fixups.iter().any(|f| f.word_idx <= start && f.word_idx.wrapping_add(1) >= start) { continue; }
+            let Some(seq) = self.words.get(start..end) else { break; };
+            let Some(repl) = neighbors(seq) else { continue; };
+            for (j,&op) in repl.iter().enumerate() {
+                if let Some(w) = self.words.get_mut(start.wrapping_add(j)) { *w = op; }
+            }
+            for j in start.wrapping_add(repl.len())..end {
+                if let Some(x) = remove.get_mut(j) { *x = true; }
+            }
+            i = end;
+        }
+        self.compact(&remove);
+    }
+}

@@ -8,6 +8,7 @@ use crate::arm64::*;
 mod copies;
 mod promote;
 mod rows;
+mod pipelines;
 mod maps;
 mod layout;
 
@@ -112,6 +113,8 @@ pub struct CodeBuf {
     after_label: usize,
     // Frame addresses materialized by the emitter may be used indirectly.
     escaped: Vec<u64>,
+    // Aligned, private 64-bit homes that survived the first allocation.
+    private_lanes: Vec<bool>,
     // (defining instruction, depth) of fresh scoped MIR storage.
     pub scoped: Vec<(usize,u64)>,
     pub preparing: Vec<(usize, usize)>,
@@ -133,6 +136,7 @@ impl CodeBuf {
             frame: 0,
             after_label: 0,
             escaped: Vec::new(),
+            private_lanes: Vec::new(),
             scoped: Vec::new(),
             preparing: Vec::new(),
             variable_sp: false,

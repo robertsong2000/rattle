@@ -26,7 +26,7 @@ fn empty() -> Slot {
 }
 
 /// Only decode the two addressing modes emitted directly by load_at/store_at.
-fn access(word: u32, frame: u64) -> Option<(u64, bool, u32)> {
+pub(super) fn access(word: u32, frame: u64) -> Option<(u64, bool, u32)> {
     let base = (word >> 5) & 31;
     let width = word >> 30;
     let depth = if base == FP && (word & 0x3fA0_0c00) == 0x3800_0000 {
@@ -355,6 +355,11 @@ impl CodeBuf {
             }
             used
         };
+        self.private_lanes = slots.iter().map(|s| s.owner != 0 && s.reg == 0 && !s.ineligible
+            && s.width == 3 && !slots.get(s.owner).map(|v| v.escapes).unwrap_or(true)).collect();
+        for &(_,_,depth) in &self.far {
+            if let Some(x) = self.private_lanes.get_mut(index(depth)) { *x = false; }
+        }
         spills.sort_unstable_by_key(|s| s.0);
         let mut at = 0usize;
         let mut skip = vec![false; self.words.len()];

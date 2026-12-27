@@ -3228,6 +3228,7 @@ fn compile_body(
         ctx.b.outline_returns();
     }
     ctx.b.simplify_copies();
+    ctx.b.pipeline_updates();
     ctx.b.vectorize_map();
     ctx.b.vectorize_rows();
     ctx.b.resolve_labels();

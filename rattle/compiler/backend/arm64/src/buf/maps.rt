@@ -88,6 +88,21 @@ impl Map {
 
 #[partial]
 fn parse(body: &[u32]) -> Option<Map> {
+    // Expand a shifted ADD immediate back to the two-step form used
+    // by the structural check. Validate the exact index and destination.
+    let mut expanded = Vec::new();
+    let body = if body.len() == 30 {
+        let index = (*body.get(1)? >> 5) & 31;
+        let k = (*body.get(26)? >> 10) & 4095;
+        if k > 15 || *body.get(26)? != (add_imm(X0,index,k) | 0x0040_0000) { return None; }
+        for (j,&w) in body.iter().enumerate() {
+            if j == 26 {
+                expanded.push(movz(X0,k<<12,0));
+                expanded.push(add_reg(X0,X0,index));
+            } else { expanded.push(w); }
+        }
+        expanded.as_slice()
+    } else { body };
     // A register coalesced with the true arm may be initialized before
     // CMP and conditionally cleared instead of selected from X0.
     let mut normalized = Vec::new();
@@ -150,7 +165,12 @@ fn parse(body: &[u32]) -> Option<Map> {
         orr_reg(pack,pack,X0) & 0x7fff_ffff,movz(X0,step,0),add_reg(X0,X0,i),
         0xb820_7800 | (output<<5) | pack,add_imm(i,i,1),NOP,
     ];
-    for (a,b) in body.iter().zip(expected.iter()) { if a != b { return None; } }
+    for (j,(&a,&b)) in body.iter().zip(expected.iter()).enumerate() {
+        // The adjacent STR W0 observes only the low word. Before the
+        // next use X0 is redefined, so either subtraction width is valid.
+        if j == 14 && a == sub_reg(X0,X0,tmp) { continue; }
+        if a != b { return None; }
+    }
     Some(Map { i,n,bias,input,output,tmp,shift,step,extra,origin,adjust })
 }
 
