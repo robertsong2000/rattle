@@ -7,6 +7,7 @@ use crate::arm64::*;
 
 mod copies;
 mod promote;
+mod rows;
 
 /// A symbolic item in the linked Mach-O image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -109,7 +110,11 @@ pub struct CodeBuf {
     after_label: usize,
     // Frame addresses materialized by the emitter may be used indirectly.
     escaped: Vec<u64>,
+    pub preparing: Vec<(usize, usize)>,
     variable_sp: bool,
+    // Direct stack traffic using a scratch address, not an escaped pointer.
+    // (load/store instruction, first address instruction, depth below FP).
+    far: Vec<(usize, usize, u64)>,
 }
 
 impl CodeBuf {
@@ -124,7 +129,9 @@ impl CodeBuf {
             frame: 0,
             after_label: 0,
             escaped: Vec::new(),
+            preparing: Vec::new(),
             variable_sp: false,
+            far: Vec::new(),
         }
     }
 
@@ -367,6 +374,19 @@ impl CodeBuf {
                 self.variable_sp = true;
             }
         }
+        self.sub_raw(rd, rn, n);
+    }
+
+    fn frame_addr(&mut self, base: u32, off: i64) {
+        let depth = 0u64.wrapping_sub(off as u64);
+        let at = self.words.len();
+        self.sub_raw(X15, base, depth);
+        if base == FP && self.frame != 0 {
+            self.far.push((self.words.len(), at, depth));
+        }
+    }
+
+    fn sub_raw(&mut self, rd: u32, rn: u32, n: u64) {
         if n == 0 {
             if rd != rn {
                 self.emit(mov_sp(rd, rn));
@@ -450,7 +470,7 @@ impl CodeBuf {
             self.add_const(X15, base, off as u64);
             self.emit(ldr_uoff(w, rt, X15, 0));
         } else {
-            self.sub_const(X15, base, (0i64.wrapping_sub(off)) as u64);
+            self.frame_addr(base, off);
             self.emit(ldr_uoff(w, rt, X15, 0));
         }
     }
@@ -471,7 +491,7 @@ impl CodeBuf {
             self.add_const(X15, base, off as u64);
             self.emit(str_uoff(w, rt, X15, 0));
         } else {
-            self.sub_const(X15, base, (0i64.wrapping_sub(off)) as u64);
+            self.frame_addr(base, off);
             self.emit(str_uoff(w, rt, X15, 0));
         }
     }

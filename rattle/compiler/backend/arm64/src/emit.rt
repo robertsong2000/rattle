@@ -1029,6 +1029,26 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     }
                     _ => {
                         self.load_word(*a, X0);
+                        if let Operand::Constant(_, divisor) = *b_op {
+                            let bits = match st {
+                                Ty::Usize => 64,
+                                Ty::Int(i) if !is_int_signed(i) => int_bits(i),
+                                _ => 0,
+                            };
+                            if divisor.is_power_of_two() && divisor.trailing_zeros() < bits
+                                && matches!(op, BinaryOp::Div(_) | BinaryOp::Rem(_)) {
+                                let k = divisor.trailing_zeros();
+                                if matches!(op, BinaryOp::Div(_)) {
+                                    self.b.emit(ubfm64(X0, X0, k, bits.wrapping_sub(1)));
+                                } else if k == 0 {
+                                    self.b.emit(movz(X0, 0, 0));
+                                } else {
+                                    self.b.emit(ubfm64(X0, X0, 0, k.wrapping_sub(1)));
+                                }
+                                self.store_word(to, X0);
+                                return Ok(());
+                            }
+                        }
                         self.load_word(*b_op, X1);
                         emit_binary_scalar(&mut self.b, *op, st);
                         self.store_word(to, X0);
@@ -1097,6 +1117,25 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         break;
                     }
                     return Ok(());
+                }
+                // Constant byte arrays, including byte-order probes, have
+                // no padding. Materialize an entire little-endian word.
+                if let View::Array(element, n) = self.types.view(c) {
+                    if matches!(n, 2 | 4 | 8) && n == h.size
+                        && matches!(self.types.view(element), View::Scalar(Ty::Int(IntTy::U8))) {
+                        let mut value = 0u64;
+                        let mut seen = 0u64;
+                        for op in fields.clone() {
+                            let Operand::Constant(_, byte) = op else { break; };
+                            value |= (byte & 255) << ((seen & 7) * 8);
+                            seen = seen.wrapping_add(1);
+                        }
+                        if seen == n {
+                            self.b.load_imm(X9, value);
+                            self.b.store_at(Width::from_bytes(n), X9, FP, neg_off(h.depth));
+                            return Ok(());
+                        }
+                    }
                 }
                 let (tag_off, tag_sz, tag_val, field_offs): (u64, u64, Option<u64>, Vec<u64>) = {
                     let Some(shape) = self.types.try_shape(c) else {
@@ -1584,6 +1623,38 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     {
                         let esz = self.types.layout(elem_ty).map(|l| l.size()).unwrap_or(0);
                         if esz > 0 && count > 0 {
+                            let bytes = esz.wrapping_mul(count);
+                            if count > 1 && bytes == h.size && esz.is_power_of_two() && esz <= 8
+                                && is_word_type(self.types, elem_ty) && bytes.is_power_of_two() {
+                                // Build small repeats in a GPR. For full vectors DUP
+                                // broadcasts exactly the low element, including floats.
+                                self.load_word(elem_op, X9);
+                                if bytes <= 8 {
+                                    self.b.emit(uxt(Width::from_bytes(esz), X9, X9));
+                                    let mut filled = esz;
+                                    while filled < bytes {
+                                        self.b.emit(orr_reg(X9, X9, X9) | ((filled as u32) << 13));
+                                        filled = filled.wrapping_mul(2);
+                                    }
+                                    self.b.store_at(Width::from_bytes(bytes), X9, FP, neg_off(h.depth));
+                                } else {
+                                    self.b.emit(0x4e00_0d20 | ((esz as u32) << 16));
+                                    self.b.sub_const(X10, FP, h.depth);
+                                    if bytes <= 64 {
+                                        for i in 0..(bytes >> 4) {
+                                            self.b.emit(0x3d80_0140 | ((i as u32) << 10));
+                                        }
+                                    } else {
+                                        self.b.load_imm(X12, bytes >> 4);
+                                        let lp = self.b.new_label();
+                                        self.b.bind(lp);
+                                        self.b.emit(0x3c81_0540); // STR Q0,[X10],#16
+                                        self.b.emit(sub_imm(X12, X12, 1));
+                                        self.b.cbnz(X12, lp);
+                                    }
+                                }
+                                return Ok(());
+                            }
                             self.write_operand_to(elem_op, FP, neg_off(h.depth))?;
                             if count > 1 {
                                 self.b.sub_const(X11, FP, h.depth);
@@ -1952,6 +2023,27 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 if let View::Simd(lane_ty, count) = self.types.view(mty) {
                     let lsz = self.types.layout(lane_ty).map(|l| l.size()).unwrap_or(1);
                     let is_bool = matches!(self.types.view(lane_ty), View::Scalar(Ty::Bool));
+                    // Extract the sign bits of groups of 16 lanes. After
+                    // weighting each byte, three pairwise sums give two masks.
+                    if !is_bool && lsz == 1 && matches!(count, 16 | 32 | 64) {
+                        if let Operand::Copy(local) = *mask_op {
+                            let mh = self.home(local);
+                            self.b.sub_const(X11, FP, mh.depth);
+                            self.b.load_imm(X10, 0x8040_2010_0804_0201);
+                            self.b.emit(0x4e08_0d41); // DUP V1.2D,X10
+                            self.b.emit(movz(X0, 0, 0));
+                            for part in 0..(count >> 4) {
+                                self.b.emit(0x3dc0_0160 | ((part as u32) << 10));
+                                self.b.emit(0x4f09_0400); // SSHR V0.16B,#7
+                                self.b.emit(0x4e21_1c00); // AND V0.16B,V0.16B,V1.16B
+                                for _ in 0..3 { self.b.emit(0x4e20_bc00); } // ADDP
+                                self.b.emit(0x0e02_3c09); // UMOV W9,V0.H[0]
+                                self.b.emit(orr_reg(X0, X0, X9) | ((part as u32) << 14));
+                            }
+                            self.store_word(to, X0);
+                            return Ok(());
+                        }
+                    }
                     let sign_shift = if is_bool {
                         0
                     } else {
@@ -1996,6 +2088,29 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 let all_ones = matches!(vop, VectorOp::AllOnesIf(_));
                 if let View::Simd(lane_ty, count) = self.types.view(h.ty) {
                     let lsz = self.types.layout(lane_ty).map(|l| l.size()).unwrap_or(1);
+                    if all_ones && lsz == 1 && matches!(count, 16 | 32 | 64) {
+                        if let Rvalue::Binary(op, _, Operand::Copy(a), Operand::Copy(b)) = inner {
+                            let ah = self.home(*a);
+                            let bh = self.home(*b);
+                            if matches!(op, BinaryOp::Eq | BinaryOp::Ne)
+                                && ah.size == count && bh.size == count
+                                && matches!(self.types.view(ah.ty), View::Simd(_, n) if n == count)
+                                && matches!(self.types.view(bh.ty), View::Simd(_, n) if n == count) {
+                                self.b.sub_const(X9, FP, ah.depth);
+                                self.b.sub_const(X10, FP, bh.depth);
+                                self.b.sub_const(X11, FP, h.depth);
+                                for part in 0..(count >> 4) {
+                                    let disp = (part as u32) << 10;
+                                    self.b.emit(0x3dc0_0120 | disp); // LDR Q0,[X9,...]
+                                    self.b.emit(0x3dc0_0141 | disp); // LDR Q1,[X10,...]
+                                    self.b.emit(0x6e21_8c00); // CMEQ V0.16B,V0.16B,V1.16B
+                                    if matches!(op, BinaryOp::Ne) { self.b.emit(0x6e20_5800); }
+                                    self.b.emit(0x3d80_0160 | disp);
+                                }
+                                return Ok(());
+                            }
+                        }
+                    }
                     let lw = Width::from_bytes(lsz);
                     let mut i: u64 = 0;
                     while i < count {
@@ -2736,6 +2851,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     ai = ai.wrapping_add(1);
                 }
 
+                let setup = self.b.words.len();
                 // Load register args (index 0..6) into X0..X5
                 let rcount = arg_ops.len().min(6);
                 ai = 0;
@@ -2763,6 +2879,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 } else {
                     self.b.emit(blr(X16));
                 }
+                self.b.preparing.push((setup, self.b.words.len()));
                 if rh.is_word && rh.size > 0 {
                     self.store_word(to, X0);
                 }
@@ -3073,6 +3190,7 @@ fn compile_body(
         pi = pi.wrapping_add(1);
     }
 
+    let args_end = ctx.b.words.len();
     // ---- Coroutine Resume dispatch (if Entry::Resume)
     if let Entry::Resume(place, tag_local, count) = &func.entry {
         let mut li: u32 = 0;
@@ -3105,9 +3223,10 @@ fn compile_body(
     // An opening's body has its own code, which finds the locals in this frame.
     if ctx.next_opening == 0 {
         let ranges: Vec<(u64, u64)> = ctx.homes.iter().map(|h| (h.depth, h.size)).collect();
-        ctx.b.promote(entry, &ranges);
+        ctx.b.promote(entry, args_end, &ranges);
     }
     ctx.b.simplify_copies();
+    ctx.b.vectorize_rows();
     ctx.b.resolve_labels();
     Ok(ctx.b)
 }

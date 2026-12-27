@@ -87,6 +87,11 @@ fn assign(
     loops: &[(usize, usize)],
     incoming: &[(usize, usize)],
     wide: bool,
+    calls: &[usize],
+    setup: &[(usize, usize)],
+    busy: u32,
+    args_end: usize,
+    frame: u64,
 ) -> u32 {
     let mut order: Vec<(usize, usize)> = Vec::new();
     for i in 0..slots.len() {
@@ -115,20 +120,34 @@ fn assign(
         if let Some(slot) = slots.get_mut(i) { *slot = s; }
     }
     order.sort_unstable_by_key(|v| v.0);
-    let mut live = [0usize; 11];
-    let mut occupied = [0usize; 11];
-    let mut quality = [0usize; 11];
+    let mut live = [0usize; 19];
+    let mut occupied = [0usize; 19];
+    let mut quality = [0usize; 19];
     let mut used = 0;
     for &(start, i) in &order {
         let Some(slot) = slots.get(i).copied() else { continue; };
-        let span = slot.last.wrapping_sub(start).max(6);
+        let span = slot.last.wrapping_sub(start).max(12).min(240);
         let value = slot.reads.wrapping_add(1).wrapping_mul(4096).checked_div(span).unwrap_or(0);
         let mut low = value;
         let mut best = None;
-        for n in 0usize..11 {
-            // X17 and X8 are free within a straight-line section. X6 and X7
-            // are also free if the function never generates a wide operation.
-            if n < 4 && (!slot.local || (wide && n >= 2)) { continue; }
+        let across_call = calls.get(calls.partition_point(|&pc| pc < start))
+            .map(|&pc| pc <= slot.last).unwrap_or(false);
+        let in_setup = setup.get(setup.partition_point(|p| p.1 <= start))
+            .map(|p| p.0 <= slot.last).unwrap_or(false);
+        let scratch = [X17, X8, X6, X7, X13, X14, X12, X16, X5, X4, X3, X2];
+        for candidate in 0usize..19 {
+            let n = if across_call { candidate.wrapping_add(12) % 19 } else { candidate };
+            // Short-lived locals may use scratch registers. A value may
+            // span a call only if it can be saved in its private frame slot.
+            // X2..X5 are unavailable throughout argument setup and calls.
+            if let Some(&r) = scratch.get(n) {
+                if across_call && (r == X8 || r == X16 || r == X14
+                    || spill(frame, i, slot, false).is_none()) { continue; }
+                if n == 1 && !slot.local { continue; }
+                if n >= 2 && n <= 3 && wide { continue; }
+                if n >= 4 && busy & (1u32 << r) != 0 { continue; }
+                if n >= 8 && (start < args_end || across_call || in_setup) { continue; }
+            }
             if let Some(&until) = live.get(n) {
                 if until <= start {
                     best = Some(n);
@@ -151,19 +170,29 @@ fn assign(
                 *owner = i;
                 *score = value;
                 if let Some(here) = slots.get_mut(i) {
-                    here.reg = match n {
-                        0 => X17,
-                        1 => X8,
-                        2 => X6,
-                        3 => X7,
-                        _ => X19.wrapping_add((n as u32).wrapping_sub(4)),
-                    };
+                    here.reg = scratch.get(n).copied()
+                        .unwrap_or(X19.wrapping_add((n as u32).wrapping_sub(12)));
                 }
-                used = used.max((n as u32).saturating_sub(3));
+                used = used.max((n as u32).saturating_sub(11));
             }
         }
     }
     used
+}
+
+// Caller-saved values spanning a call can use their own unaliased home.
+// Restrict this to homes reachable by one unscaled FP or scaled SP operation.
+fn spill(frame: u64, i: usize, slot: Slot, load: bool) -> Option<u32> {
+    let width = Width::from_bytes(1u64 << slot.width);
+    let depth = (i as u64).wrapping_mul(8);
+    if depth <= 256 {
+        let off = 0i64.wrapping_sub(depth as i64);
+        return Some(if load { ldur(width, slot.reg, FP, off) } else { stur(width, slot.reg, FP, off) });
+    }
+    let disp = frame.wrapping_sub(depth) >> slot.width;
+    if disp >= 4096 { return None; }
+    Some(if load { ldr_uoff(width, slot.reg, SP, disp as u32) }
+        else { str_uoff(width, slot.reg, SP, disp as u32) })
 }
 
 fn preserve(words: &mut Vec<u32>, count: u32, restore: bool) {
@@ -188,8 +217,8 @@ fn preserve(words: &mut Vec<u32>, count: u32, restore: bool) {
 
 impl CodeBuf {
     #[partial]
-    pub fn promote(&mut self, entry: usize, ranges: &[(u64, u64)]) {
-        if self.variable_sp || self.frame > 32768 || ranges.is_empty() { return; }
+    pub fn promote(&mut self, entry: usize, args_end: usize, ranges: &[(u64, u64)]) {
+        if self.variable_sp || self.frame > 1048576 || ranges.is_empty() { return; }
         let mut slots = slots_of(self.frame, ranges, &self.escaped);
         let mut split = vec![false; self.words.len().wrapping_add(1)];
         let mut loops: Vec<(usize, usize)> = Vec::new();
@@ -211,6 +240,20 @@ impl CodeBuf {
         for fix in &self.fixups {
             if let Some(flag) = split.get_mut(fix.word_idx.wrapping_add(1)) { *flag = true; }
         }
+        // A far access is emitted as one indivisible sequence. Only the
+        // generated X15 address setup can be dropped along with its memory op.
+        let mut accesses = Vec::with_capacity(self.words.len());
+        let mut far = self.far.iter().peekable();
+        for (pc, &w) in self.words.iter().enumerate() {
+            let mut a = access(w, self.frame);
+            if let Some(&&(end, _, depth)) = far.peek() {
+                if end == pc {
+                    a = Some((depth, w & 0x0040_0000 != 0, w >> 30));
+                    let _ = far.next();
+                }
+            }
+            accesses.push(a);
+        }
         let mut wide = false;
         let mut block = entry;
         for (pc, &word) in self.words.iter().enumerate() {
@@ -219,7 +262,7 @@ impl CodeBuf {
                 block = pc.wrapping_add(1);
             }
             if (word & 31) == X6 || (word & 31) == X7 { wide = true; }
-            if let Some((depth, load, width)) = access(word, self.frame) {
+            if let Some((depth, load, width)) = accesses.get(pc).copied().flatten() {
                 if depth & 7 != 0 {
                     // An unaligned store can overlap two adjacent lanes.
                     if let Some(owner) = slots.get(index(depth)).map(|s| s.owner) {
@@ -253,14 +296,73 @@ impl CodeBuf {
             joined.push((left, b));
         }
         if !joined.is_empty() { incoming.sort_unstable_by_key(|edge| edge.0); }
-        let used = assign(&mut slots, &joined, &incoming, wide);
+        let mut calls = Vec::new();
+        let mut busy = 0u32;
+        for fix in &self.fixups {
+            match fix.kind {
+                super::FixupKind::Branch { link: true } | super::FixupKind::CallExt => calls.push(fix.word_idx),
+                super::FixupKind::Branch { link: false } => {},
+                super::FixupKind::U32Offset { rd, .. } | super::FixupKind::AdrpAdd { rd, .. } =>
+                    busy |= 1u32 << (rd & 31),
+            }
+        }
+        for patch in &self.patches {
+            if let super::BranchKind::Adr(r) = patch.kind { busy |= 1u32 << (r & 31); }
+        }
+        // The emitter defines scratch registers explicitly in Rd, including
+        // argument preparation. Exclude both outputs of paired loads.
+        for (pc, &w) in self.words.iter().enumerate() {
+            if w & 0xffff_fc1f == blr(0) { calls.push(pc); }
+            let preparing = self.preparing.get(self.preparing.partition_point(|p| p.1 <= pc))
+                .map(|p| p.0 <= pc).unwrap_or(false);
+            if (pc >= args_end && !preparing) || w & 31 >= X6 { busy |= 1u32 << (w & 31); }
+            // Exclusive stores and CAS also write a register in Rs.
+            if w & 0x3f00_0000 == 0x0800_0000 { busy |= 1u32 << ((w >> 16) & 31); }
+            if w & 0x3a40_0000 == 0x2840_0000 { busy |= 1u32 << ((w >> 10) & 31); }
+        }
+        calls.sort_unstable();
+        let used = assign(&mut slots, &joined, &incoming, wide, &calls, &self.preparing, busy, args_end, self.frame);
+        let mut spills: Vec<(usize, u32, u32)> = Vec::new();
+        for (i, &slot) in slots.iter().enumerate() {
+            if slot.reg == 0 || slot.reg >= X19 { continue; }
+            for &pc in calls.iter().skip(calls.partition_point(|&pc| pc < slot.first)) {
+                if pc > slot.last { break; }
+                if let (Some(save), Some(restore)) = (spill(self.frame, i, slot, false), spill(self.frame, i, slot, true)) {
+                    spills.push((pc, save, restore));
+                }
+            }
+        }
+        spills.sort_unstable_by_key(|s| s.0);
+        let mut at = 0usize;
+        let mut skip = vec![false; self.words.len()];
+        for &(end, begin, depth) in &self.far {
+            if slots.get(index(depth)).map(|s| s.reg).unwrap_or(0) != 0 {
+                for pc in begin..end {
+                    if let Some(flag) = skip.get_mut(pc) { *flag = true; }
+                }
+            }
+        }
         let mut now = Vec::with_capacity(self.words.len().wrapping_add(1));
         let mut out = Vec::with_capacity(self.words.len());
         for (pc, &word) in self.words.iter().enumerate() {
             if pc == entry { preserve(&mut out, used, false); }
             now.push(out.len());
+            if skip.get(pc).copied().unwrap_or(false) { continue; }
+            let first = at;
+            while let Some(&(site, save, _)) = spills.get(at) {
+                if site != pc { break; }
+                out.push(save);
+                at = at.wrapping_add(1);
+            }
+            if at != first {
+                out.push(word);
+                for j in first..at {
+                    if let Some(&(_, _, restore)) = spills.get(j) { out.push(restore); }
+                }
+                continue;
+            }
             if word == mov_sp(SP, FP) { preserve(&mut out, used, true); }
-            if let Some((depth, load, width)) = access(word, self.frame) {
+            if let Some((depth, load, width)) = accesses.get(pc).copied().flatten() {
                 let reg = slots.get(index(depth)).map(|s| s.reg).unwrap_or(0);
                 if reg == XZR { continue; }
                 let rt = word & 31;
@@ -276,7 +378,18 @@ impl CodeBuf {
             out.push(word);
         }
         now.push(out.len());
+        // Branch targets enter before spills. A link relocation patches the
+        // actual call instruction, after the saves.
+        let mut offsets = Vec::new();
+        for f in &self.fixups {
+            let first = spills.partition_point(|s| s.0 < f.word_idx);
+            let last = spills.partition_point(|s| s.0 <= f.word_idx);
+            offsets.push(last.wrapping_sub(first));
+        }
         self.reindex(&now);
+        for (f, &extra) in self.fixups.iter_mut().zip(offsets.iter()) {
+            f.word_idx = f.word_idx.wrapping_add(extra);
+        }
         self.words = out;
     }
 }

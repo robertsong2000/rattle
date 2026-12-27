@@ -1,0 +1,228 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Late instruction selection for unsigned byte-row reductions. Check the
+//! entire scalar body (including its index, stride, arithmetic widths and
+//! loop-carried dependencies) before adding a vector prefix. No symbol names,
+//! addresses, data contents or assumptions about input lengths are used.
+use super::{BranchKind, CodeBuf};
+use crate::arm64::*;
+
+#[derive(Clone, Copy)]
+struct Rows {
+    columns: u32,
+    index: u32,
+    base: u32,
+    tmp: u32,
+    byte: u32,
+    count: u32,
+    sum: u32,
+    above: u32,
+    left: u32,
+}
+
+#[derive(Drop)]
+struct Reader<'a> {
+    words: &'a [u32],
+    at: usize,
+    used: u32,
+}
+
+impl<'a> Reader<'a> {
+    fn word(&self) -> Option<u32> { self.words.get(self.at).copied() }
+
+    fn take(&mut self, expected: u32) -> Option<()> {
+        if self.word()? != expected { return None; }
+        self.at = self.at.wrapping_add(1);
+        Some(())
+    }
+
+    fn distinct(&mut self, reg: u32) -> Option<u32> {
+        let mask = 1u32 << (reg & 31);
+        if reg >= 31 || self.used & mask != 0 { return None; }
+        self.used |= mask;
+        Some(reg)
+    }
+
+    fn reduction(&mut self, tmp: u32) -> Option<u32> {
+        let acc = self.distinct((self.word()? >> 5) & 31)?;
+        if self.word()? == (add_reg(acc, acc, tmp) & 0x7fff_ffff) {
+            self.take(add_reg(acc, acc, tmp) & 0x7fff_ffff)?;
+            return Some(acc);
+        }
+        self.take(add_reg(tmp, acc, tmp))?;
+        self.take(ubfm64(acc, tmp, 0, 31))?;
+        Some(acc)
+    }
+
+    // The row prefixes are accumulated at 32 bits. Require a separate
+    // temporary for each prefix so no old value can be loop-carried.
+    #[partial]
+    fn parse(&mut self, back: usize) -> Option<Rows> {
+        let cmp = self.word()?;
+        let index = self.distinct((cmp >> 5) & 31)?;
+        let columns = self.distinct((cmp >> 16) & 31)?;
+        self.take(cmp_reg(index, columns))?;
+        self.take(NOP)?;
+        let first = self.word()?;
+        let base = self.distinct((first >> 5) & 31)?;
+        let byte = self.distinct(first & 31)?;
+        self.take(0x3860_6800 | (index << 16) | (base << 5) | byte)?;
+        let mut prefixes = Vec::new();
+        let mut last = self.distinct(self.word()? & 31)?;
+        self.take(mov_reg(last, byte))?;
+        prefixes.push(last);
+        let tmp = self.distinct(self.word()? & 31)?;
+        let mut count = 1u32;
+        loop {
+            if count >= 8 { return None; }
+            if count == 1 {
+                self.take(add_reg(tmp, columns, index))?;
+            } else {
+                if count.is_power_of_two() {
+                    self.take(lsl_imm(tmp, columns, count.trailing_zeros()))?;
+                    self.take(add_reg(tmp, tmp, index))?;
+                } else {
+                    self.take(movz(tmp, count, 0))?;
+                    let product = mul(tmp, tmp, columns);
+                    if self.word()? == ((product & !0x7c00) | (index << 10)) {
+                        self.take((product & !0x7c00) | (index << 10))?;
+                    } else {
+                        self.take(product)?;
+                        self.take(add_reg(tmp, tmp, index))?;
+                    }
+                }
+            }
+            self.take(0x3860_6800 | (tmp << 16) | (base << 5) | byte)?;
+            count = count.wrapping_add(1);
+            let plus = add_reg(tmp, last, byte);
+            let dest = self.word()? & 31;
+            if dest != tmp && self.word()? == (add_reg(dest, last, byte) & 0x7fff_ffff) {
+                self.take(add_reg(dest, last, byte) & 0x7fff_ffff)?;
+                last = self.distinct(dest)?;
+                prefixes.push(last);
+                continue;
+            }
+            let final_row = self.word()? == (plus & 0x7fff_ffff);
+            self.take(if final_row { plus & 0x7fff_ffff } else { plus })?;
+            last = self.distinct(self.word()? & 31)?;
+            if final_row {
+                self.take(mov_reg(last, tmp))?;
+                break;
+            }
+            self.take(ubfm64(last, tmp, 0, 31))?;
+            prefixes.push(last);
+        }
+        let sum = self.reduction(tmp)?;
+        let mut src = *prefixes.first()?;
+        for &r in prefixes.iter().skip(1) {
+            self.take(add_reg(tmp, src, r) & 0x7fff_ffff)?;
+            src = tmp;
+        }
+        if src != tmp { return None; }
+        let above = self.reduction(tmp)?;
+        self.take(sub_reg(tmp, columns, index) & 0x7fff_ffff)?;
+        self.take(mul(tmp, last, tmp) & 0x7fff_ffff)?;
+        let left = self.reduction(tmp)?;
+        self.take(add_imm(index, index, 1))?;
+        if self.at != back { return None; }
+        Some(Rows { columns, index, base, tmp, byte, count, sum, above, left })
+    }
+}
+
+impl Rows {
+    #[partial]
+    fn prefix(self, out: &mut Vec<u32>) {
+        let n = self.columns;
+        let i = self.index;
+        let a = self.tmp;
+        let remaining = self.byte;
+        // Keep at least one scalar iteration. It defines every temporary
+        // exactly as in the original code. The 16-bit weights must fit.
+        let begin = out.len();
+        out.push(cmp_imm(n, 8));
+        out.push(NOP);
+        out.push(0xf140_401f | (n << 5)); // CMP n, #65536
+        out.push(NOP);
+        for d in 3u32..6 { out.push(0x4f00_0400 | d); } // MOVI .4S,#0
+        out.push(movz(a, 0x0100, 0));
+        out.push(movk(a, 0x0302, 1));
+        out.push(movk(a, 0x0504, 2));
+        out.push(movk(a, 0x0706, 3));
+        out.push(fmov_from_gpr(true, 7, a));
+        out.push(0x2f08_a4e7); // UXTL V7.8H,V7.8B = 0..7
+        out.push(mov_reg(remaining, n));
+        let top = out.len();
+        out.push(add_reg(a, self.base, i));
+        let load = 0x0cc0_7000 | (n << 16) | (a << 5); // LD1 .8B,[a],n
+        out.push(load);
+        out.push(0x2f08_a400); // UXTL V0.8H,V0.8B
+        for row in 1..self.count {
+            out.push(load | 2);
+            out.push(if row == 1 { 0x4ea0_1c01 } else { 0x4e60_8421 }); // V1 += prefix
+            out.push(0x2e22_1000); // UADDW V0.8H,V0.8H,V2.8B
+        }
+        // Even for eight rows, prefixes <= 2040 and their sum <= 7140.
+        out.push(0x6e60_6803); // UADALP V3.4S,V0.8H
+        out.push(0x6e60_6824); // UADALP V4.4S,V1.8H
+        out.push(0x4e02_0c06 | (remaining << 5)); // DUP .8H
+        out.push(0x6e67_84c6); // SUB V6.8H,V6.8H,V7.8H
+        out.push(0x2e66_8005); // UMLAL
+        out.push(0x6e66_8005); // UMLAL2
+        out.push(add_imm(i, i, 8));
+        out.push(sub_imm(remaining, remaining, 8));
+        out.push(cmp_imm(remaining, 8));
+        out.push(b_cond(Cond::Hi, (top as i64).wrapping_sub(out.len() as i64)));
+        for (v, acc) in [(3u32, self.sum), (4, self.above), (5, self.left)] {
+            out.push(0x4eb1_b800 | (v << 5)); // ADDV S0,Vn.4S
+            out.push(fmov_to_gpr(false, a, 0));
+            out.push(add_reg(acc, acc, a) & 0x7fff_ffff);
+        }
+        for (off, cond) in [(1usize, Cond::Ls), (3, Cond::Hs)] {
+            let pc = begin.wrapping_add(off);
+            let delta = out.len().wrapping_sub(pc);
+            if let Some(w) = out.get_mut(pc) { *w = b_cond(cond, delta as i64); }
+        }
+    }
+}
+
+impl CodeBuf {
+    // This pass runs last. The prefix has internal PC-relative branches and
+    // no later pass may delete words inside it. Existing labels still enter
+    // the scalar loop, including the original back edge.
+    #[partial]
+    pub fn vectorize_rows(&mut self) {
+        for (k, exit) in self.patches.iter().enumerate() {
+            let Some(back) = self.patches.get(k.wrapping_add(1)) else { break; };
+            if !matches!(exit.kind, BranchKind::Cond(Cond::Hs) | BranchKind::Flags(2))
+                || !matches!(back.kind, BranchKind::B) { continue; }
+            let start = exit.word_idx.wrapping_sub(1);
+            if start == 0 || start >= back.word_idx
+                || self.labels.get(back.label).copied().flatten() != Some(start)
+                || self.labels.get(exit.label).copied().flatten() != Some(back.word_idx.wrapping_add(1)) {
+                continue;
+            }
+            let mut reader = Reader { words: &self.words, at: start, used: 0 };
+            let Some(rows) = reader.parse(back.word_idx) else { continue; };
+            if self.words.get(start.wrapping_sub(1)).copied() != Some(movz(rows.index, 0, 0)) {
+                continue;
+            }
+            // Restrict to leaf GPR functions. No FP or vector value can
+            // be live across the prefix. Avoid splitting relocations.
+            if self.fixups.iter().any(|f| f.word_idx.wrapping_add(2) >= start && f.word_idx <= back.word_idx)
+                || self.words.iter().any(|&w| (w >> 25) & 7 == 7 || w & 0x0e00_0000 == 0x0c00_0000) {
+                continue;
+            }
+            let mut out = Vec::new();
+            let mut now = Vec::new();
+            for (pc, &w) in self.words.iter().enumerate() {
+                if pc == start { rows.prefix(&mut out); }
+                now.push(out.len());
+                out.push(w);
+            }
+            now.push(out.len());
+            self.reindex(&now);
+            self.words = out;
+            break;
+        }
+    }
+}

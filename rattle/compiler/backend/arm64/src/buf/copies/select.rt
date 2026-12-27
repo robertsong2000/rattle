@@ -38,10 +38,22 @@ impl CodeBuf {
         let b = *self.words.get(alt)?;
         let x = *self.words.get(end.wrapping_sub(1))?;
         let next = *self.words.get(end)?;
-        // if cond { t = 0; d = t } else { d = s }. Preserve t on the false path.
-        let t = b & 31;
         let d = a & 31;
         let s = (a >> 16) & 31;
+        if end == alt.wrapping_add(1) && a == mov_reg(d, s) && b == mov_reg(d, (b >> 16) & 31)
+            && d != XZR {
+            return Some((end, select(d, (b >> 16) & 31, s, code), NOP, NOP));
+        }
+        if end == alt.wrapping_add(1) && a == mov_reg(d, s) && b == movz(d, 0, 0) && d != XZR {
+            return Some((end, select(d, XZR, s, code), NOP, NOP));
+        }
+        if end == alt.wrapping_add(1) && a == mov_reg(d, s) && b & 0xffc0_03ff == (0xf940_03e0 | d)
+            && !self.variable_sp && d != XZR && s != d
+            && ((((b >> 10) & 4095) as u64) << 3).wrapping_add(8) <= self.frame {
+            return Some((end, b, select(d, d, s, code), NOP));
+        }
+        // if cond { t = 0; d = t } else { d = s }. Preserve t on the false path.
+        let t = b & 31;
         if end == alt.wrapping_add(2) && a == mov_reg(d, s) && b == movz(t, 0, 0)
             && x == mov_reg(d, t) && t != XZR && d != XZR && d != t {
             return Some((end, select(d, XZR, s, code), select(t, XZR, t, code), NOP));
