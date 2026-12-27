@@ -6,6 +6,7 @@
 mod doubles;
 mod wide;
 mod late;
+mod trace;
 mod select;
 
 use super::{BranchKind, BranchPatch, CodeBuf};
@@ -153,7 +154,13 @@ impl CodeBuf {
             self.copy_pass(false);
         }
         self.merge_bounds();
+        self.trim_reads();
+        self.defer_moves();
+        self.cache_header();
         self.load_neighbors();
+        self.fold_offsets();
+        self.fold_pairs();
+        self.loop_layout();
     }
 
     #[partial]

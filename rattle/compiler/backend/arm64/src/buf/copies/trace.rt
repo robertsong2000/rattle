@@ -1,0 +1,498 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Local allocation on loops with cold exits. The normal allocator must
+//! account for calls on all paths. Here we reload when re-entering from
+//! outside and retain values only across a call-free set of back edges.
+use super::{BranchKind,CodeBuf,DATA,DEST,LEFT,RIGHT};
+use super::wide::usage;
+use crate::arm64::*;
+
+fn effects(w: u32) -> (u32,u32) {
+    let d = 1u32 << (w & 31);
+    let a = 1u32 << ((w>>5)&31);
+    let b = 1u32 << ((w>>16)&31);
+    if w & 0xffc0_0000 == 0xa940_0000 { return (a,d | (1u32<<((w>>10)&31))); }
+    if w & 0xffc0_0000 == 0x3dc0_0000 || w & 0xffc0_0000 == 0x3d80_0000 { return (a,0); }
+    if w & 0xffe0_fc00 == 0x6e20_8c00 { return (0,0); }
+    if w & 0xffe0_0c10 == 0xfa40_0000 { return (a|b,0); }
+    if w & 0xffe0_8000 == 0x9b00_0000 { return (a|b|(1u32<<((w>>10)&31)),d); }
+    if w == 0xa8c1_7bfd { return (1u32<<SP,0); }
+    if w == RET { return (0xfffc_0003,0); }
+    if w == blr(X16) { return (u32::MAX,0); }
+    let u = usage(w);
+    if u == 0 { return (u32::MAX,0); }
+    let mut reads = 0;
+    if u & LEFT != 0 { reads |= a; }
+    if u & RIGHT != 0 { reads |= b; }
+    if u & DATA != 0 { reads |= d; }
+    (reads,if u & DEST != 0 { d } else { 0 })
+}
+
+impl CodeBuf {
+    #[partial]
+    pub fn trace_live(&self) -> Vec<u32> {
+        let mut live = vec![0u32;self.words.len()];
+        let mut jumps = vec![usize::MAX;self.words.len()];
+        let mut fixed = vec![false;self.words.len()];
+        for (k,p) in self.patches.iter().enumerate() {
+            if let Some(t) = jumps.get_mut(p.word_idx) { *t = k; }
+        }
+        let mut call = vec![false;self.words.len()];
+        for f in &self.fixups {
+            if let crate::buf::FixupKind::Branch { link:true } = f.kind {
+                if let Some(t) = call.get_mut(f.word_idx) { *t=true; }
+            }
+            for k in 0..2 {
+                if let Some(t) = fixed.get_mut(f.word_idx.wrapping_add(k)) { *t = true; }
+            }
+        }
+        for _ in 0..16 {
+            let mut next = u32::MAX;
+            let mut changed = false;
+            for (pc,&w) in self.words.iter().enumerate().rev() {
+                if let Some(p) = self.patches.get(jumps.get(pc).copied().unwrap_or(usize::MAX)) {
+                    let dest = self.labels.get(p.label).copied().flatten().unwrap_or(usize::MAX);
+                    let edge = live.get(dest).copied().unwrap_or(u32::MAX);
+                    next = match p.kind {
+                        BranchKind::B => edge,
+                        BranchKind::Test(_) => next | edge | 1,
+                        BranchKind::Cbz(r) | BranchKind::Cbnz(r) => next | edge | (1u32<<(r&31)),
+                        BranchKind::Adr(_) => u32::MAX,
+                        _ => next | edge,
+                    };
+                } else if call.get(pc).copied().unwrap_or(false) {
+                    next = 0xfffd_413f;
+                } else if fixed.get(pc).copied().unwrap_or(true) {
+                    next = u32::MAX;
+                } else {
+                    if w == RET { next = 0; }
+                    let (uses,defs) = effects(w);
+                    next = uses | (next & !defs);
+                }
+                if let Some(t) = live.get_mut(pc) {
+                    if *t != next { *t = next; changed = true; }
+                }
+            }
+            if !changed { return live; }
+        }
+        vec![u32::MAX;self.words.len()]
+    }
+
+    #[partial]
+    pub(super) fn cache_header(&mut self) {
+        if self.variable_sp || self.private_lanes.is_empty() || self.words.len() > 8192
+            || self.patches.iter().any(|p| matches!(p.kind,BranchKind::Adr(_))) { return; }
+        let mut edge = vec![false;self.words.len()];
+        for p in &self.patches {
+            if let Some(t) = edge.get_mut(p.word_idx) { *t = true; }
+        }
+        for back in self.patches.iter().rev() {
+            let Some(Some(top)) = self.labels.get(back.label).copied() else { continue; };
+            let end = back.word_idx;
+            if top >= end || end.wrapping_sub(top) > 256 || !matches!(back.kind,BranchKind::B) { continue; }
+            let Some(&w) = self.words.get(top) else { continue; };
+            if w & 0xffe0_03e0 != 0xf840_03a0
+                || self.fixups.iter().any(|f| f.word_idx.wrapping_add(1) >= top && f.word_idx <= end)
+                || self.patches.iter().any(|p| matches!(self.labels.get(p.label),Some(Some(d)) if *d>top && *d<=end)) { continue; }
+            let live = self.trace_live();
+            let mut free = 0x3fffeu32 & !live.get(top).copied().unwrap_or(u32::MAX);
+            let mut dirty = Vec::new();
+            for pc in top..=end {
+                if edge.get(pc).copied().unwrap_or(true) { continue; }
+                let Some(&op) = self.words.get(pc) else { return; };
+                let (reads,writes) = effects(op);
+                free &= !(reads|writes);
+                if let Some((dep,false,_)) = crate::buf::promote::access(op,self.frame) {
+                    dirty.push(dep >> 3); dirty.push(dep.wrapping_add(7) >> 3);
+                }
+            }
+            if free == 0 { continue; }
+            let mut loads = Vec::new();
+            let mut skip = vec![false;self.words.len()];
+            for pc in top..end.min(top.wrapping_add(12)) {
+                if free == 0 { break; }
+                let next = pc.wrapping_add(1);
+                let Some(&a) = self.words.get(pc) else { return; };
+                let Some(&b) = self.words.get(next) else { return; };
+                let Some((depth,true,3)) = crate::buf::promote::access(a,self.frame) else { continue; };
+                let lane = depth >> 3;
+                if depth & 7 != 0 || dirty.contains(&lane)
+                    || !self.private_lanes.get(lane as usize).copied().unwrap_or(false) { continue; }
+                let reg = a&31;
+                if reg >= FP || edge.get(next).copied().unwrap_or(true) { continue; }
+                let (uses,defs) = effects(b);
+                let bit = 1u32<<reg;
+                if uses == u32::MAX || uses & bit == 0 || !matches!(b & 0xffe0_fc1f,0xeb00_001f | 0xfa40_9002)
+                    && b & 0x3fe0_ec00 != 0x3860_6800 { continue; }
+                if live.get(next.wrapping_add(1)).copied().unwrap_or(u32::MAX) & bit & !defs != 0 { continue; }
+                let r = free.trailing_zeros();
+                free &= !(1u32<<r);
+                let mut op = b;
+                for shift in [5u32,16] {
+                    if (b>>shift)&31 == reg { op = (op & !(31u32<<shift)) | (r<<shift); }
+                }
+                loads.push((pc,(a & !31u32)|r,op));
+            }
+            if loads.is_empty() { continue; }
+            for &(pc,_,op) in &loads {
+                if let Some(t) = skip.get_mut(pc) { *t = true; }
+                if let Some(t) = self.words.get_mut(pc.wrapping_add(1)) { *t = op; }
+            }
+            let mut now = Vec::new();
+            let mut out = Vec::new();
+            for (i,&op) in self.words.iter().enumerate() {
+                now.push(out.len());
+                if i == top { for &(_,load,_) in &loads { out.push(load); } }
+                if !skip.get(i).copied().unwrap_or(true) { out.push(op); }
+            }
+            now.push(out.len());
+            // External branches must go through the preheader.
+            let hot = self.labels.len();
+            self.labels.push(None);
+            for p in &mut self.patches {
+                if p.word_idx >= top && p.word_idx <= end && self.labels.get(p.label).copied().flatten()==Some(top) {
+                    p.label = hot;
+                }
+            }
+            self.reindex(&now);
+            if let Some(l) = self.labels.get_mut(hot) { *l = Some(top.wrapping_add(loads.len())); }
+            self.words = out;
+            break;
+        }
+    }
+}
+
+impl CodeBuf {
+    // Some of the last widening/merging steps expose a fully covered
+    // narrow load. Recheck the final live set, including branch targets.
+    #[partial]
+    pub(super) fn trim_reads(&mut self) {
+        if self.words.len()>8192 || self.variable_sp { return; }
+        let mut remove = vec![false;self.words.len()];
+        let mut fixed = vec![false;self.words.len()];
+        for f in &self.fixups {
+            for k in 0..2 {
+                if let Some(t) = fixed.get_mut(f.word_idx.wrapping_add(k)) { *t=true; }
+            }
+        }
+        for p in &self.patches {
+            if let Some(t) = fixed.get_mut(p.word_idx) { *t=true; }
+            if let Some(Some(i)) = self.labels.get(p.label) {
+                if let Some(t) = fixed.get_mut(*i) { *t=true; }
+            }
+        }
+        let live = self.trace_live();
+        for i in 1..self.words.len().saturating_sub(1) {
+            let j = i.wrapping_add(1);
+            if fixed.get(i).copied().unwrap_or(true) || fixed.get(j).copied().unwrap_or(true) { continue; }
+            let Some(&a) = self.words.get(i) else { break; };
+            let Some(&b) = self.words.get(j) else { break; };
+            if a&0x3fff_fc00 != 0x3940_0000 || b&0x3fff_fc00 != 0x3940_0000 || (a>>30)>=(b>>30) { continue; }
+            let base = (a>>5)&31;
+            let other = (b>>5)&31;
+            if base >= FP || other >= FP || other == a&31 { continue; }
+            let k = i.wrapping_sub(1);
+            if other != base && (fixed.get(k).copied().unwrap_or(true)
+                || self.words.get(k).copied()!=Some(mov_reg(other,base))) { continue; }
+            if live.get(j).copied().unwrap_or(u32::MAX) & (1u32<<(a&31)) != 0 { continue; }
+            if let Some(t) = remove.get_mut(i) { *t=true; }
+            if base != other && other != b&31 && live.get(j.wrapping_add(1)).copied().unwrap_or(u32::MAX)&(1u32<<other)==0 {
+                if let Some(t) = remove.get_mut(k) { *t=true; }
+                if let Some(t) = self.words.get_mut(j) { *t=(b & !0x3e0)|(base<<5); }
+            }
+        }
+        self.compact(&remove);
+    }
+}
+
+impl CodeBuf {
+    // Delay a suffix of parallel moves until the single-predecessor
+    // taken block. That block must not admit a fall-through predecessor.
+    #[partial]
+    pub(super) fn defer_moves(&mut self) {
+        if self.words.len()>8192 || self.variable_sp
+            || !self.words.iter().any(|&w| w & 0xffff_fc1f == 0xad40_0400)
+            || self.patches.iter().any(|p| matches!(p.kind,BranchKind::Adr(_))) { return; }
+        let live = self.trace_live();
+        let mut moved = vec![false;self.words.len()];
+        let mut inserts = Vec::new();
+        for p in &self.patches {
+            let pc = p.word_idx;
+            if pc<3 || !matches!(p.kind,BranchKind::Cond(_) | BranchKind::Flags(_)) { continue; }
+            let Some(Some(dest)) = self.labels.get(p.label).copied() else { continue; };
+            if dest<=pc.wrapping_add(1) || dest>=self.words.len()
+                || !self.patches.iter().any(|q| q.word_idx.wrapping_add(1)==dest && matches!(q.kind,BranchKind::B))
+                || self.patches.iter().any(|q| q.word_idx!=pc && self.labels.get(q.label)==self.labels.get(p.label)) { continue; }
+            let cmp = pc.wrapping_sub(1);
+            let Some(&test) = self.words.get(cmp) else { continue; };
+            if test&0xffc0_001f != cmp_imm(0,0) { continue; }
+            let keep = live.get(pc.wrapping_add(1)).copied().unwrap_or(u32::MAX) | (1u32<<((test>>5)&31));
+            let mut start = cmp;
+            while start>0 {
+                let Some(&w) = self.words.get(start.wrapping_sub(1)) else { break; };
+                if w&0xffe0_ffe0 != mov_reg(0,0) || keep&(1u32<<(w&31))!=0 { break; }
+                start=start.wrapping_sub(1);
+            }
+            if start==cmp || self.fixups.iter().any(|f| f.word_idx.wrapping_add(1)>=start && f.word_idx<=pc)
+                || self.labels.iter().any(|l| matches!(l,Some(t) if *t>=start && *t<=pc)) { continue; }
+            for i in start..cmp { if let Some(t)=moved.get_mut(i) { *t=true; } }
+            inserts.push((dest,start,cmp));
+        }
+        if inserts.is_empty() { return; }
+        let mut now = Vec::new();
+        let mut out = Vec::new();
+        for (i,&w) in self.words.iter().enumerate() {
+            now.push(out.len());
+            for &(dest,start,end) in &inserts {
+                if dest==i {
+                    if let Some(seq) = self.words.get(start..end) {
+                        for &op in seq { out.push(op); }
+                    }
+                }
+            }
+            if !moved.get(i).copied().unwrap_or(true) { out.push(w); }
+        }
+        now.push(out.len());
+        self.reindex(&now);
+        self.words=out;
+    }
+}
+
+// Reuse a page-displaced base for two nearby loads. Keep the exact load
+// widths and order, including any intervening aliasing store.
+impl CodeBuf {
+    #[partial]
+    pub(super) fn fold_offsets(&mut self) {
+        if self.words.len()>8192 || self.variable_sp
+            || !self.words.iter().any(|&w| w&0xffe0_001f == movz(X0,0,0) && w&0x1e_0000 != 0) { return; }
+        let mut cut = vec![false;self.words.len()];
+        for p in &self.patches {
+            if let Some(x)=cut.get_mut(p.word_idx) { *x=true; }
+            if let Some(Some(t))=self.labels.get(p.label) {
+                if let Some(x)=cut.get_mut(*t) { *x=true; }
+            }
+        }
+        for f in &self.fixups {
+            for j in 0..2 {
+                if let Some(x)=cut.get_mut(f.word_idx.wrapping_add(j)) { *x=true; }
+            }
+        }
+        let live = self.trace_live();
+        let mut drop = vec![false;self.words.len()];
+        for i in 0..self.words.len().saturating_sub(5) {
+            let Some(&w)=self.words.get(i) else { break; };
+            if w&0xffe0_001f != movz(X0,0,0) { continue; }
+            let imm=(w>>5)&65535;
+            if imm<4096 || imm&7!=0 { continue; }
+            let Some(&a)=self.words.get(i.wrapping_add(1)) else { continue; };
+            let Some(&b)=self.words.get(i.wrapping_add(2)) else { continue; };
+            let x=(a>>16)&31;
+            let y=(b>>5)&31;
+            if a!=add_reg(X0,X0,x) || b&0xffff_fc00!=0xf860_6800 || x==0 || y==0 || x>=FP || y>=FP || b&31==x || b&31==y { continue; }
+            let mut free = 0x3fffeu32 & !live.get(i).copied().unwrap_or(u32::MAX);
+            let mut needs_zero = true;
+            for j in i..self.words.len().min(i.wrapping_add(24)) {
+                if cut.get(j).copied().unwrap_or(true) || drop.get(j).copied().unwrap_or(true) { break; }
+                let Some(&op)=self.words.get(j) else { break; };
+                let (reads,defs)=effects(op);
+                if j>i.wrapping_add(2) && needs_zero {
+                    if reads&1!=0 { break; }
+                    if defs&1!=0 { needs_zero=false; }
+                }
+                free &= !(reads|defs);
+                if free==0 || defs & ((1u32<<x)|(1u32<<y)) != 0 || reads==u32::MAX { break; }
+                if j<=i.wrapping_add(2) || op&0xffe0_001f!=movz(X0,0,0) || b&31==X0 { continue; }
+                let other=(op>>5)&65535;
+                if other>>12!=imm>>12 || other&7!=0 { continue; }
+                let end=j.wrapping_add(5);
+                let Some(seq)=self.words.get(j..end) else { break; };
+                let Some(&narrow)=seq.get(3) else { break; };
+                let d=narrow&31;
+                if narrow!=ldr_uoff(Width::B32,d,X0,0) || d==0 || d>=FP
+                    || seq.get(1).copied()!=Some(a) || seq.get(2).copied()!=Some(add_reg(X0,y,X0))
+                    || seq.get(4).copied()!=Some(ldr_uoff(Width::B64,X0,X0,0))
+                    || (j..end).any(|k| cut.get(k).copied().unwrap_or(true)) { continue; }
+                free &= !(1u32<<d);
+                if free==0 { break; }
+                let r=free.trailing_zeros();
+                let first=[add_reg(r,y,x),add_imm12(r,r,imm>>12),ldr_uoff(Width::B64,b&31,r,(imm&4095)>>3)];
+                for (k,&ins) in first.iter().enumerate() {
+                    if let Some(t)=self.words.get_mut(i.wrapping_add(k)) { *t=ins; }
+                }
+                for k in j..j.wrapping_add(3) { if let Some(t)=drop.get_mut(k) { *t=true; } }
+                if let Some(t)=self.words.get_mut(j.wrapping_add(3)) { *t=ldr_uoff(Width::B32,d,r,(other&4095)>>2); }
+                if let Some(t)=self.words.get_mut(j.wrapping_add(4)) { *t=ldr_uoff(Width::B64,X0,r,(other&4095)>>3); }
+                break;
+            }
+        }
+        self.compact(&drop);
+    }
+}
+
+impl CodeBuf {
+    #[partial]
+    pub(super) fn fold_pairs(&mut self) {
+        if self.words.len()>8192 || self.variable_sp { return; }
+        let mut cut = vec![false;self.words.len()];
+        for p in &self.patches {
+            if let Some(x)=cut.get_mut(p.word_idx) { *x=true; }
+            if let Some(Some(t))=self.labels.get(p.label) {
+                if let Some(x)=cut.get_mut(*t) { *x=true; }
+            }
+        }
+        for f in &self.fixups {
+            for j in 0..2 {
+                if let Some(x)=cut.get_mut(f.word_idx.wrapping_add(j)) { *x=true; }
+            }
+        }
+        let mut drop = vec![false;self.words.len()];
+        let live = self.trace_live();
+        for i in 0..self.words.len().saturating_sub(5) {
+            let end=i.wrapping_add(6);
+            let Some(seq)=self.words.get(i..end) else { break; };
+            let Some(&a)=seq.first() else { break; };
+            if !matches!(a&0xffc0_0000,0x3940_0000 | 0xd340_0000 | 0x7940_0000 | 0x9240_0000 | 0xaa00_0000 | 0xd100_0000)
+                || (i..end).any(|k| cut.get(k).copied().unwrap_or(true) || drop.get(k).copied().unwrap_or(true)) { continue; }
+            let Some(&b)=seq.get(1) else { break; };
+            let Some(&c)=seq.get(2) else { break; };
+            let Some(&d)=seq.get(3) else { break; };
+            let Some(&e)=seq.get(4) else { break; };
+            let Some(&f)=seq.get(5) else { break; };
+            let r=a&31;
+            let base=(a>>5)&31;
+            // Split the low and high 32 bits independently, avoiding
+            // a false dependency of the high part on the low result.
+            if a==ubfm64(X0,base,0,31) && base!=0 && b==mov_reg(b&31,X0)
+                && b&31!=0 && b&31!=base && b&31<FP && c==eor_reg(X0,base,X0) {
+                if let Some(t)=self.words.get_mut(i) { *t=a|(b&31); }
+                if let Some(t)=drop.get_mut(i.wrapping_add(1)) { *t=true; }
+                if let Some(t)=self.words.get_mut(i.wrapping_add(2)) { *t=0x9260_7c00|(base<<5); }
+                continue;
+            }
+            // Two neighboring bytes, one used only as an unsigned addend.
+            let off=(a>>10)&4095;
+            let high=c&31;
+            if a==ldr_uoff(Width::B8,r,base,off) && off&1==0
+                && b==add_reg(b&31,(b>>5)&31,r) && c==ldr_uoff(Width::B8,high,base,off.wrapping_add(1))
+                && r<FP && base<FP && r!=base && (b>>5)&31!=r && (b>>5)&31<FP
+                && b&31<FP && b&31!=base && b&31!=r && high<FP
+                && live.get(i.wrapping_add(3)).copied().unwrap_or(u32::MAX)&(1u32<<r)==0 {
+                if let Some(t)=self.words.get_mut(i) { *t=ldr_uoff(Width::B16,r,base,off>>1); }
+                if let Some(t)=self.words.get_mut(i.wrapping_add(1)) { *t=b|0x0020_0000; }
+                if let Some(t)=self.words.get_mut(i.wrapping_add(2)) { *t=lsr_imm(high,r,8); }
+                continue;
+            }
+            // Only Z is consumed before flags are overwritten.
+            if a&0xffc0_0000==0x9240_0000 && r<FP && b==cmp_imm(r,0)
+                && c&0xffc0_03e0==0xb240_03e0 && d&0xffe0_fc00==0x0b00_0000
+                && e&0xffe0_ec00==0x9a80_0000 && f&0xffe0_fc1f==0x6b00_001f {
+                if let Some(t)=self.words.get_mut(i) { *t=a|0x6000_0000; }
+                if let Some(t)=drop.get_mut(i.wrapping_add(1)) { *t=true; }
+                continue;
+            }
+            // Decrement and forward to two outputs without a third register.
+            if a&0xffc0_001f==sub_imm(0,0,0) && base!=0 && base<FP && b==mov_reg(b&31,X0)
+                && b&31!=0 && b&31<FP && c==mov_reg(base,X0)
+                && live.get(i.wrapping_add(3)).copied().unwrap_or(u32::MAX)&1==0 {
+                if let Some(t)=self.words.get_mut(i) { *t=a|base; }
+                if let Some(t)=self.words.get_mut(i.wrapping_add(1)) { *t=mov_reg(b&31,base); }
+                if let Some(t)=drop.get_mut(i.wrapping_add(2)) { *t=true; }
+                continue;
+            }
+            // Join the first and third halfword loads without reading
+            // anything beyond the two adjacent fields. Retain the zero
+            // extended mask for both the AND and its downstream consumers.
+            let m=b&31;
+            let src=(c>>5)&31;
+            if a==ldr_uoff(Width::B16,r,base,1) && b==ldr_uoff(Width::B16,m,base,2)
+                && c==lsrv(X0,src,m) && d==ldr_uoff(Width::B16,m,base,0)
+                && e==and_reg(X0,X0,m) && f==add_reg(f&31,r,X0)
+                && base!=0 && base<FP && r!=0 && m!=0 && r<FP && m<FP
+                && r!=base && m!=base && r!=m && r!=src
+                && live.get(end).copied().unwrap_or(u32::MAX)&(1u32<<r)==0 {
+                if let Some(t)=self.words.get_mut(i) { *t=ldr_uoff(Width::B32,r,base,0); }
+                if let Some(t)=self.words.get_mut(i.wrapping_add(3)) { *t=ubfm64(m,r,0,15); }
+                if let Some(t)=self.words.get_mut(i.wrapping_add(5)) { *t=add_reg(f&31,X0,r)|0x0040_4000; }
+                continue;
+            }
+            // A high doubleword load followed by the adjacent low word,
+            // separated by integer computation or ordinary frame reads.
+            let y=(c>>5)&31;
+            if a!=mov_reg(r,X0) || r==0 || r>=FP || b!=add_imm(X0,X0,8)
+                || y==0 || y==r || y>=FP || c!=(0xf860_6800|(y<<5)) { continue; }
+            let mut busy = 1u32 | (1u32<<r) | (1u32<<y);
+            for j in i.wrapping_add(3)..self.words.len().min(i.wrapping_add(11)) {
+                if cut.get(j).copied().unwrap_or(true) || drop.get(j).copied().unwrap_or(true) { break; }
+                let Some(&w)=self.words.get(j) else { break; };
+                let reg=w&31;
+                if w&!31u32 == (0xf860_6800|(r<<16)|(y<<5)) && reg<FP && busy&(1u32<<reg)==0 {
+                    let dead=live.get(j.wrapping_add(1)).copied().unwrap_or(u32::MAX)&(1u32<<r)==0
+                        && !self.words.get(i.wrapping_add(3)..j).unwrap_or(&[]).iter().any(|&op| effects(op).0&(1u32<<r)!=0);
+                    if dead { if let Some(t)=drop.get_mut(i) { *t=true; } }
+                    if let Some(t)=self.words.get_mut(i.wrapping_add(1)) { *t=add_reg(X0,y,if dead {X0} else {r}); }
+                    if let Some(t)=self.words.get_mut(i.wrapping_add(2)) { *t=ldp_off(reg,X0,X0,0); }
+                    if let Some(t)=drop.get_mut(j) { *t=true; }
+                    break;
+                }
+                let (uses,defs)=effects(w);
+                if defs & ((1u32<<r)|(1u32<<y))!=0 || uses==u32::MAX
+                    || !super::wide::pure(w) && w&0xffe0_03e0!=0xf840_03a0 { break; }
+                busy |= uses|defs;
+            }
+        }
+        self.compact(&drop);
+    }
+}
+
+// Put a short straight-line backedge next to its loop header when
+// the alternative arm contains calls. Both arms end in explicit jumps
+// to the same header. No instruction is speculated across a branch.
+impl CodeBuf {
+    #[partial]
+    pub(super) fn loop_layout(&mut self) {
+        if self.relocatable || self.words.len()>8192 || self.fixups.is_empty()
+            || self.patches.iter().any(|p| matches!(p.kind,BranchKind::Adr(_))) { return; }
+        for (idx,&p) in self.patches.iter().enumerate() {
+            if !matches!(p.kind,BranchKind::Cond(Cond::Ne)|BranchKind::Flags(1)) { continue; }
+            let cold=p.word_idx.wrapping_add(1);
+            let Some(Some(hot))=self.labels.get(p.label).copied() else { continue; };
+            if hot<cold.wrapping_add(32) { continue; }
+            let Some(k)=self.patches.iter().position(|q| q.word_idx.wrapping_add(1)==hot) else { continue; };
+            let Some(a)=self.patches.get(k) else { continue; };
+            let Some(b)=self.patches.get(k.wrapping_add(1)) else { continue; };
+            let Some(Some(top))=self.labels.get(a.label).copied() else { continue; };
+            let end=b.word_idx.wrapping_add(1);
+            if top>=p.word_idx || end<=hot || end>self.words.len() || end.wrapping_sub(hot)>64
+                || self.labels.get(b.label).copied().flatten()!=Some(top)
+                || !matches!(a.kind,BranchKind::B) || !matches!(b.kind,BranchKind::B)
+                || self.fixups.iter().any(|f| f.word_idx.wrapping_add(1)>=hot && f.word_idx<end)
+                || !self.fixups.iter().any(|f| f.word_idx>=cold && f.word_idx<hot
+                    && matches!(f.kind,crate::buf::FixupKind::Branch{link:true})) { continue; }
+            let mut out=Vec::new();
+            let mut now=vec![0usize;self.words.len().wrapping_add(1)];
+            for (lo,hi) in [(0usize,cold),(hot,end),(cold,hot),(end,self.words.len())] {
+                for i in lo..hi {
+                    if let Some(t)=now.get_mut(i) { *t=out.len(); }
+                    let Some(&op)=self.words.get(i) else { return; };
+                    out.push(op);
+                }
+            }
+            if let Some(t)=now.get_mut(self.words.len()) { *t=out.len(); }
+            let label=self.labels.len();
+            self.labels.push(Some(cold));
+            if let Some(t)=self.patches.get_mut(idx) {
+                t.kind=BranchKind::Cond(Cond::Eq);
+                t.label=label;
+            }
+            let mut ordered=Vec::new();
+            for (lo,hi) in [(0usize,cold),(hot,end),(cold,hot),(end,self.words.len())] {
+                for &q in &self.patches {
+                    if q.word_idx>=lo && q.word_idx<hi { ordered.push(q); }
+                }
+            }
+            self.patches=ordered;
+            self.reindex(&now);
+            self.words=out;
+            break;
+        }
+    }
+}

@@ -2031,6 +2031,21 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                             self.b.sub_const(X11, FP, mh.depth);
                             self.b.load_imm(X10, 0x8040_2010_0804_0201);
                             self.b.emit(0x4e08_0d41); // DUP V1.2D,X10
+                            if count == 32 {
+                                // One reduction tree for both vectors. After three
+                                // pairwise adds, lanes 0..3 hold the four masks.
+                                self.b.emit(0xad40_0960); // LDP Q0,Q2,[X11]
+                                self.b.emit(0x4f09_0400);
+                                self.b.emit(0x4f09_0442);
+                                self.b.emit(0x4e21_1c00);
+                                self.b.emit(0x4e21_1c42);
+                                self.b.emit(0x4e22_bc00); // ADDP V0.16B,V0.16B,V2.16B
+                                self.b.emit(0x4e20_bc00);
+                                self.b.emit(0x4e20_bc00);
+                                self.b.emit(0x0e04_3c00); // UMOV W0,V0.S[0]
+                                self.store_word(to,X0);
+                                return Ok(());
+                            }
                             self.b.emit(movz(X0, 0, 0));
                             for part in 0..(count >> 4) {
                                 self.b.emit(0x3dc0_0160 | ((part as u32) << 10));
@@ -3228,6 +3243,7 @@ fn compile_body(
         ctx.b.outline_returns();
     }
     ctx.b.simplify_copies();
+    ctx.b.forward_masks();
     ctx.b.pipeline_updates();
     ctx.b.vectorize_map();
     ctx.b.vectorize_rows();

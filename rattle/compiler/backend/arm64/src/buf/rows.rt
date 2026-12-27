@@ -134,6 +134,70 @@ impl<'a> Reader<'a> {
 }
 
 impl Rows {
+    // Flatten the row weights only when their sole consumer forms
+    // n * above + left. Byte j then has weight 8*n-j. In 32-byte
+    // groups this is 32 times each earlier prefix plus the dot
+    // product of the final lane sums and [32,31,...,1].
+    #[partial]
+    fn flat(self, out: &mut Vec<u32>) -> usize {
+        let n = self.columns;
+        let a = self.tmp;
+        let r = self.byte;
+        let start = out.len();
+        out.push(cmp_imm(n,0));
+        out.push(NOP);
+        out.push(cmp_imm(n,1024)); // at most 256 * 255 per halfword
+        out.push(NOP);
+        out.push(0xf240_081f | (n<<5)); // TST Xn,#7
+        out.push(NOP);
+        out.push(mov_reg(a,self.base));
+        out.push(lsr_imm(r,n,3));
+        for d in 0u32..6 { out.push(0x4f00_0400|d); }
+        let top = out.len();
+        out.push(0xacc2_4410 | (a<<5)); // LDP Q16,Q17,[a],#64
+        out.push(0xad7f_4c12 | (a<<5)); // LDP Q18,Q19,[a,#-32]
+        for k in 0u32..4 {
+            out.push(0x6e60_6804 | (k<<5) | (k&1)); // UADALP
+            out.push(0x2e30_1000 | ((k&1)<<30) | ((k>>1)<<16) | (k<<5) | k);
+        }
+        for k in 0u32..4 {
+            out.push(0x6e60_6804 | (k<<5) | (k&1));
+            out.push(0x2e32_1000 | ((k&1)<<30) | ((k>>1)<<16) | (k<<5) | k);
+        }
+        out.push(0xf100_0400|(r<<5)|r); // SUBS
+        out.push(b_cond(Cond::Ne,(top as i64).wrapping_sub(out.len() as i64)));
+        out.push(0x4ea5_8484);
+        out.push(0x4f25_5484); // SHL V4.4S,#5
+        out.push(0x4f00_0405);
+        out.push(movz(a,0x0708,0));
+        out.push(movk(a,0x0506,1));
+        out.push(movk(a,0x0304,2));
+        out.push(movk(a,0x0102,3));
+        out.push(fmov_from_gpr(true,6,a));
+        out.push(0x2f08_a4c6);
+        out.push(0x4f00_8512);
+        for k in [3u32,2,1,0] {
+            out.push(0x6e60_6805 | (k<<5)); // UADALP
+            out.push(0x2e66_8004 | (k<<5)); // UMLAL
+            out.push(0x6e66_8004 | (k<<5)); // UMLAL2
+            if k != 0 { out.push(0x4e72_84c6); }
+        }
+        for (v,acc) in [(4u32,self.left),(5,self.sum)] {
+            out.push(0x4eb1_b800 | (v<<5));
+            out.push(fmov_to_gpr(false,a,0));
+            out.push(add_reg(acc,acc,a)&0x7fff_ffff);
+        }
+        out.push(mov_reg(self.index,n));
+        let done = out.len();
+        out.push(NOP);
+        for (off,c) in [(1usize,Cond::Eq),(3,Cond::Hi),(5,Cond::Ne)] {
+            let pc = start.wrapping_add(off);
+            let delta = out.len().wrapping_sub(pc);
+            if let Some(w) = out.get_mut(pc) { *w = b_cond(c,delta as i64); }
+        }
+        done
+    }
+
     #[partial]
     fn prefix(self, out: &mut Vec<u32>) {
         let n = self.columns;
@@ -254,10 +318,29 @@ impl CodeBuf {
                 || self.words.iter().any(|&w| (w >> 25) & 7 == 7 || w & 0x0e00_0000 == 0x0c00_0000) {
                 continue;
             }
+            let end = back.word_idx.wrapping_add(1);
+            let last = end.wrapping_add(2);
+            let d = self.words.get(last).copied().unwrap_or(0)&31;
+            let mut dead = reader.used;
+            for r in [rows.tmp,rows.base,rows.index,rows.columns,rows.sum,d] { dead &= !(1u32<<r); }
+            let flat = rows.count == 8
+                && self.words.get(end).copied() == Some(ubfm64(rows.tmp,rows.columns,0,31))
+                && self.words.get(end.wrapping_add(1)).copied() == Some(mul(rows.tmp,rows.tmp,rows.above)&0x7fff_ffff)
+                && self.words.get(last).copied() == Some(add_reg(d,rows.tmp,rows.left)&0x7fff_ffff)
+                && !self.fixups.iter().any(|f| f.word_idx >= end && f.word_idx <= last)
+                && !self.patches.iter().any(|p| p.word_idx >= end && p.word_idx <= last)
+                && self.trace_live().get(last.wrapping_add(1)).copied().unwrap_or(u32::MAX)&dead == 0;
             let mut out = Vec::new();
             let mut now = Vec::new();
             for (pc, &w) in self.words.iter().enumerate() {
-                if pc == start { rows.prefix(&mut out); }
+                if pc == start {
+                    let join = if flat { Some(rows.flat(&mut out)) } else { None };
+                    rows.prefix(&mut out);
+                    if let Some(j) = join {
+                        let delta = out.len().wrapping_sub(j);
+                        if let Some(w) = out.get_mut(j) { *w = b_rel(delta as i64); }
+                    }
+                }
                 now.push(out.len());
                 out.push(w);
             }

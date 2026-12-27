@@ -12,6 +12,24 @@ struct Update {
 }
 #[partial]
 fn update(body: &[u32]) -> Option<Update> {
+    if body.len() == 14 {
+        // A covered 32-bit read and an address copy have both died.
+        let key = *body.get(7)? & 31;
+        if *body.get(4)? != ldr_uoff(Width::B64,X0,X0,0) { return None; }
+        let mut expanded = Vec::new();
+        for (k,&op) in body.iter().enumerate() {
+            if k==4 {
+                expanded.push(mov_reg(key,X0));
+                expanded.push(ldr_uoff(Width::B32,X0,X0,0));
+                expanded.push(ldr_uoff(Width::B64,X0,key,0));
+            } else { expanded.push(op); }
+        }
+        return full_update(&expanded);
+    }
+    full_update(body)
+}
+#[partial]
+fn full_update(body: &[u32]) -> Option<Update> {
     if body.len() != 16 { return None; }
     let i = (*body.first()? >> 5) & 31;
     let n = (*body.first()? >> 16) & 31;
@@ -50,9 +68,9 @@ impl Update {
         out.push(NOP);
         let top = out.len();
         out.push(sub_reg(X0,self.n,self.i));
-        out.push(cmp_imm(X0,4));
+        out.push(cmp_imm(X0,8));
         out.push(NOP);
-        for _ in 0..4 {
+        for _ in 0..8 {
             out.push(add_reg(X0,self.offset,self.i));
             out.push(0xf860_6800 | (self.input<<5) | self.key);
             out.push(mul(self.key,self.key,self.factor));
@@ -164,5 +182,104 @@ impl CodeBuf {
             i = end;
         }
         self.compact(&remove);
+    }
+}
+
+// Forward the lanes of two equality comparisons directly to the weighted
+// reduction. Keep the stores in case the original vector is also consumed.
+// V2 and V3 are transient emitter scratch registers, like V0 and V1.
+impl CodeBuf {
+    // Two four-lane copies feed the compare. Preserve the original store
+    // order and both frame images. Reload neither image if disjoint.
+    #[partial]
+    fn pack_inputs(&self, i:usize, end:usize, mask:u32) -> Option<Vec<u32>> {
+        if i < 20 || self.variable_sp { return None; }
+        let start = i.wrapping_sub(20);
+        if self.labels.iter().any(|l| matches!(l,Some(p) if *p>start && *p<=i))
+            || self.fixups.iter().any(|f| f.word_idx.wrapping_add(1)>=start && f.word_idx<i)
+            || self.patches.iter().any(|p| p.word_idx>=start && p.word_idx<i) { return None; }
+        let body = self.words.get(start..i)?;
+        let mut out = Vec::new();
+        let mut restore = Vec::new();
+        let mut prev = ((mask>>10)&4095) as u64;
+        let mask_depth = prev;
+        for (offset,base,r,v) in [(0usize,X17,X9,4u32),(8,X0,X10,6)] {
+            let addr = *body.get(17usize.wrapping_add(r.wrapping_sub(X9) as usize))?;
+            if addr & 0xffc0_03ff != sub_imm(r,FP,0) { return None; }
+            let depth = ((addr>>10)&4095) as u64;
+            if depth < 32 || depth>self.frame || depth.max(prev).wrapping_sub(depth.min(prev))<32 || depth.max(mask_depth).wrapping_sub(depth.min(mask_depth))<32 { return None; }
+            prev = depth;
+            let off = self.frame.wrapping_sub(depth);
+            if off & 7 != 0 || off>32736 { return None; }
+            let mut seen = 0;
+            for k in 0u32..4 {
+                let pos = offset.wrapping_add(k as usize);
+                let ld = *body.get(pos)?;
+                let d = ld&31;
+                if d>=FP || d==X0 || d==X17 || seen&(1u32<<d)!=0
+                    || ld!=ldr_uoff(Width::B64,d,base,k)
+                    || *body.get(pos.wrapping_add(if offset==0 {4} else {5}))?
+                        != str_uoff(Width::B64,d,SP,((off>>3) as u32).wrapping_add(k)) { return None; }
+                seen |= 1u32<<d;
+                restore.push((d,0x4e08_3c00 | ((k&1)<<20) | (v.wrapping_add(k>>1)<<5) | d));
+            }
+
+            out.push(0xad40_0000 | (v.wrapping_add(1)<<10) | (base<<5) | v);
+            // X9 can be reused only after both input pointer calculations.
+            out.push(addr);
+            out.push(0xad00_0000 | (v.wrapping_add(1)<<10) | (r<<5) | v);
+        }
+        if *body.get(12)? != mov_reg(X17,*body.get(11)? & 31) { return None; }
+        restore.push((X17,0x4e18_3cf1));
+        let mut live = *self.trace_live().get(end)? & !((1u32<<X9)|(1u32<<X10)|(1u32<<X11));
+        for &(r,op) in restore.iter().rev() {
+            if live & (1u32<<r) != 0 { out.push(op); live &= !(1u32<<r); }
+        }
+        out.push(mask);
+        Some(out)
+    }
+
+    #[partial]
+    pub fn forward_masks(&mut self) {
+        let mut drop = vec![false;self.words.len()];
+        for i in 1..self.words.len().saturating_sub(22) {
+            if self.words.get(i).copied() != Some(0x3dc0_0120) { continue; }
+            let Some(&addr) = self.words.get(i.wrapping_sub(1)) else { continue; };
+            if addr & 0xffc0_03ff != sub_imm(X11,FP,0) { continue; }
+            let expected = [
+                0x3dc0_0120,0x3dc0_0141,0x6e21_8c00,0x3d80_0160,
+                0x3dc0_0520,0x3dc0_0541,0x6e21_8c00,0x3d80_0560,
+                addr,movz(X10,0x0201,0),movk(X10,0x0804,1),movk(X10,0x2010,2),
+                movk(X10,0x8040,3),0x4e08_0d41,
+                0xad40_0960,0x4f09_0400,0x4f09_0442,0x4e21_1c00,0x4e21_1c42,
+                0x4e22_bc00,0x4e20_bc00,0x4e20_bc00,0x0e04_3c00,
+            ];
+            let end = i.wrapping_add(expected.len());
+            let Some(body) = self.words.get(i..end) else { continue; };
+            if body.iter().zip(expected.iter()).any(|(x,y)| x != y) || self.labels.iter().any(|l| matches!(l,Some(p) if *p>=i && *p<end))
+                || self.fixups.iter().any(|f| f.word_idx.wrapping_add(1)>=i && f.word_idx<end) { continue; }
+            for (j,op) in [(2usize,0x6e21_8c02u32),(3,0x3d80_0162),(6,0x6e21_8c03),(7,0x3d80_0563),
+                    (17,0x4e21_1c40),(18,0x4e21_1c62)] {
+                if let Some(t) = self.words.get_mut(i.wrapping_add(j)) { *t = op; }
+            }
+            if let Some(seq) = self.pack_inputs(i,end,addr) {
+                let start = i.wrapping_sub(20);
+                for pc in start..i {
+                    if let Some(&op) = seq.get(pc.wrapping_sub(start)) {
+                        if let Some(t) = self.words.get_mut(pc) { *t = op; }
+                    } else if let Some(t) = drop.get_mut(pc) { *t = true; }
+                }
+                for (k,op) in [(2usize,0x6e26_8c82u32),(6,0x6e27_8ca3)] {
+                    if let Some(t) = self.words.get_mut(i.wrapping_add(k)) { *t = op; }
+                }
+                for k in [0usize,1,4,5] {
+                    if let Some(t) = drop.get_mut(i.wrapping_add(k)) { *t = true; }
+                }
+            }
+            for j in [8usize,14,15,16] {
+                if let Some(t) = drop.get_mut(i.wrapping_add(j)) { *t = true; }
+            }
+        }
+        self.compact(&drop);
     }
 }
