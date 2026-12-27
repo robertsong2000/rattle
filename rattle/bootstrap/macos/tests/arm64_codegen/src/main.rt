@@ -5,6 +5,7 @@
 
 use core::simd::prelude::{SimdPartialEq, u8x32};
 use std::io::{self, Read, Write};
+use std::time::Instant;
 
 #[inline(always)]
 fn read16(s: &[u8], pos: usize) -> u16 {
@@ -24,15 +25,58 @@ fn read64(s: &[u8], pos: usize) -> u64 {
     read32(a, 0) as u64 | ((read32(a, 4) as u64) << 32)
 }
 
+fn moves(data: &[u8], gap: usize) {
+    let n = data.len();
+    let mut part = vec![0xabu8; n + gap];
+    part[..n].copy_from_slice(data);
+    part.copy_within(..n, gap);
+    io::stdout().write_all(&part).unwrap();
+    part.copy_within(gap..gap + n, 0);
+    io::stdout().write_all(&part).unwrap();
+}
+
+#[inline(never)]
+fn memory(data: &[u8], compare: bool) {
+    let n = if compare { data.len() / 2 } else { data.len() };
+    let mut other = vec![0u8; n];
+    if compare {
+        other.copy_from_slice(&data[n..]);
+    }
+    // Keep the timestamp live across the loop to exercise register allocation.
+    let start = Instant::now();
+    if compare {
+        let mut count = 0usize;
+        for i in 0..n {
+            if data[i] != other[i] { count += 1; }
+        }
+        eprintln!("{}", start.elapsed().as_nanos());
+        io::stdout().write_all(&count.to_le_bytes()).unwrap();
+    } else {
+        other.copy_from_slice(data);
+        eprintln!("{}", start.elapsed().as_nanos());
+        io::stdout().write_all(&other).unwrap();
+    }
+}
+
 fn main() {
     let mut data = Vec::new();
     io::stdin().read_to_end(&mut data).unwrap();
+    // The first byte selects the test. The move case also has a gap byte.
+    if data[0] == 1 {
+        moves(&data[2..], data[1] as usize);
+        return;
+    }
+    if data[0] >= 2 {
+        memory(&data[1..], data[0] == 2);
+        return;
+    }
+    let data = &mut data[1..];
     let mut out = Vec::new();
     let mut i = 0usize;
     while i + 8 <= data.len() {
-        let word = read64(&data, i);
-        let x = read32(&data, i);
-        let y = read32(&data, i + 4);
+        let word = read64(data, i);
+        let x = read32(data, i);
+        let y = read32(data, i + 4);
         let t = if x > y { x } else { y };
         let k = if x < 0x80000000 { x } else { 0 };
         let a = data[i];
