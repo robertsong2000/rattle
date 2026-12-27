@@ -1,0 +1,301 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Combine little-endian byte joins on AArch64. Only ordinary, non-writeback
+//! loads of adjacent bytes from the same base may be joined. No extra byte
+//! is read. A store, label, relocation or unrecognized operation ends a run.
+use super::{CodeBuf, BranchKind, fields, DEST, LEFT, RIGHT, DATA};
+use crate::arm64::*;
+
+#[derive(Clone, Copy)]
+struct Fact {
+    stamp: usize,
+    // Register value = unique origin + offset (origin 0 is a constant).
+    origin: usize,
+    offset: u64,
+    // If size != 0 the entire value also equals load(base + at, size) << shift.
+    base: usize,
+    at: u64,
+    size: u32,
+    shift: u32,
+    load: usize,
+}
+
+fn fresh(stamp: usize) -> Fact {
+    Fact { stamp, origin: stamp, offset: 0, base: 0, at: 0, size: 0, shift: 0, load: 0 }
+}
+
+fn fact(regs: &[Fact], r: u32, start: usize) -> Fact {
+    match regs.get(r as usize) {
+        Some(f) if f.stamp >= start => *f,
+        _ => fresh((r as usize).wrapping_add(1)),
+    }
+}
+
+fn same(a: Fact, b: Fact) -> bool { a.origin == b.origin && a.offset == b.offset }
+
+fn combine(regs: &[Fact], start: usize, rd: u32, lo: Fact, hi: Fact) -> Option<u32> {
+    if lo.size == 0 || lo.size != hi.size || lo.shift != 0 || hi.shift != lo.size * 8
+        || lo.base == 0 || lo.base != hi.base || lo.at.wrapping_add(lo.size as u64) != hi.at {
+        return None;
+    }
+    let width = match lo.size {
+        1 => Width::B16,
+        2 => Width::B32,
+        4 => Width::B64,
+        _ => return None,
+    };
+    // Recheck that the base is still available. SP has distinct semantics.
+    let mut fallback = None;
+    for r in 0u32..31 {
+        let p = fact(regs, r, start);
+        if p.origin != lo.base { continue; }
+        let diff = lo.at.wrapping_sub(p.offset) as i64;
+        if diff == 0 { return Some(ldr_uoff(width, rd, r, 0)); }
+        if diff >= -256 && diff <= 255 { fallback = Some(ldur(width, rd, r, diff)); }
+    }
+    fallback
+}
+
+fn usage(w: u32) -> u32 {
+    if w & 0xff80_0000 == 0xf280_0000 { return DEST | DATA; }
+    if w & 0x7fbf_fc00 == 0x1e22_0000 || w & 0x7fbf_fc00 == 0x1e23_0000 {
+        return LEFT;
+    }
+    fields(w)
+}
+
+// Only non-flag-setting integer expressions and explicitly subsumed loads
+// can be removed. Unknown instructions conservatively use every register.
+fn pure(w: u32) -> bool {
+    w & 0xffe0_0000 == movz(0, 0, 0) || w & 0xffc0_0000 == 0xd340_0000
+        || w & 0xffc0_0000 == add_imm(0, 0, 0) || w & 0xff80_0000 == 0xf280_0000
+        || w & 0xffe0_0c00 == 0x9a80_0000
+        || w & 0xffe0_fc00 == add_reg(0, 0, 0) || w & 0xffe0_fc00 == and_reg(0, 0, 0)
+        || w & 0xffe0_fc00 == orr_reg(0, 0, 0) || w & 0xffe0_fc00 == lslv(0, 0, 0)
+}
+
+impl CodeBuf {
+    #[partial]
+    pub(super) fn combine_loads(&mut self, targets: &[bool], remove: &mut [bool]) {
+        let mut protected = vec![false; self.words.len()];
+        for fix in &self.fixups {
+            if let Some(x) = protected.get_mut(fix.word_idx) { *x = true; }
+            if let Some(x) = protected.get_mut(fix.word_idx.wrapping_add(1)) { *x = true; }
+        }
+        for br in &self.patches {
+            if let Some(x) = protected.get_mut(br.word_idx) { *x = true; }
+        }
+        let mut folded = vec![false; self.words.len()];
+        let mut regs = [fresh(0); 32];
+        let mut start = 33usize;
+        let mut last = (fresh(0), fresh(0), fresh(0));
+        for (i, insn) in self.words.iter_mut().enumerate() {
+            let stamp = i.wrapping_add(33);
+            if targets.get(i).copied().unwrap_or(true) { start = stamp; }
+            if remove.get(i).copied().unwrap_or(true) { continue; }
+            let w = *insn;
+            let rd = w & 31;
+            let rn = (w >> 5) & 31;
+            let rm = (w >> 16) & 31;
+            let u = usage(w);
+            if !protected.get(i).copied().unwrap_or(true) && w == cmp_reg(rn, rm) && rn != XZR {
+                let value = fact(&regs, rm, start);
+                if value.origin == 0 && value.offset < 4096 { *insn = cmp_imm(rn, value.offset as u32); }
+            }
+            if u == 0 || u & DATA != 0 || rd == XZR || protected.get(i).copied().unwrap_or(true) {
+                start = stamp.wrapping_add(1);
+                continue;
+            }
+            if u & DEST == 0 { continue; }
+            let a = fact(&regs, rn, start);
+            let b = fact(&regs, rm, start);
+            let mut v = fresh(stamp);
+            if w == mov_reg(rd, rm) && rm != XZR {
+                v = b;
+            } else if w & 0xffe0_0000 == movz(0, 0, 0) {
+                v.origin = 0;
+                v.offset = ((w >> 5) & 65535) as u64;
+            } else if w == add_reg(rd, rn, rm) && rn != XZR && rm != XZR {
+                if b.origin == 0 {
+                    v.origin = a.origin;
+                    v.offset = a.offset.wrapping_add(b.offset);
+                    if b.offset == 0 { *insn = mov_reg(rd, rn); }
+                    else if b.offset < 4096 { *insn = add_imm(rd, rn, b.offset as u32); }
+                } else if last.2.stamp >= start && same(last.0, a) && same(last.1, b) {
+                    v = last.2;
+                } else {
+                    last = (a, b, v);
+                }
+            } else if w == and_reg(rd, rn, rm) && a.origin == 0 && b.origin == 0 {
+                v.origin = 0;
+                v.offset = a.offset & b.offset;
+                if v.offset <= 65535 { *insn = movz(rd, v.offset as u32, 0); }
+            } else if w == and_reg(rd, rn, rm) && b.origin == 0 && b.offset != 0
+                    && b.offset & b.offset.wrapping_add(1) == 0 {
+                *insn = ubfm64(rd, rn, 0, b.offset.trailing_ones().wrapping_sub(1));
+            } else if w == orr_reg(rd, rn, rm) && b.origin == 0 && b.offset == 0 {
+                *insn = mov_reg(rd, rn);
+                v = a;
+            } else if w == sub_reg(rd, rn, rm) && rn != XZR && b.origin == 0 && b.offset < 4096 {
+                *insn = sub_imm(rd, rn, b.offset as u32);
+            } else if w == mul(rd, rn, rm) && b.origin == 0 && b.offset.is_power_of_two() {
+                *insn = lsl_imm(rd, rn, b.offset.trailing_zeros());
+            } else if w == lsrv(rd, rn, rm) && b.origin == 0 {
+                *insn = lsr_imm(rd, rn, (b.offset & 63) as u32);
+            } else if w == lslv(rd, rn, rm) && b.origin == 0 {
+                let k = (b.offset & 63) as u32;
+                *insn = lsl_imm(rd, rn, k);
+                if a.size != 0 && a.shift == 0 && k == a.size * 8 && k <= 32 {
+                    v = a;
+                    v.origin = stamp;
+                    v.offset = 0;
+                    v.shift = k;
+                }
+            } else if w & 0xffff_0000 == 0xd340_0000 && a.size != 0
+                && a.shift.wrapping_add(a.size * 8) <= ((w >> 10) & 63).wrapping_add(1) {
+                v = a;
+                *insn = mov_reg(rd, rn);
+            } else if w & 0x3fc0_0000 == 0x3940_0000 && rn != SP && a.origin != 0 {
+                v.size = 1u32 << (w >> 30);
+                v.base = a.origin;
+                v.at = a.offset.wrapping_add((((w >> 10) & 4095) * v.size) as u64);
+                v.load = i;
+            } else if w == orr_reg(rd, rn, rm) && rn != XZR && rm != XZR {
+                if let Some(load) = combine(&regs, start, rd, a, b) {
+                    *insn = load;
+                    v.size = a.size * 2;
+                    v.base = a.base;
+                    v.at = a.at;
+                    v.load = i;
+                    if let Some(x) = folded.get_mut(a.load) { *x = true; }
+                    if let Some(x) = folded.get_mut(b.load) { *x = true; }
+                }
+            }
+            v.stamp = stamp;
+            if let Some(slot) = regs.get_mut(rd as usize) { *slot = v; }
+        }
+        // One reverse sweep resolves forward edges, a second also propagates
+        // through back edges. Starting at all-live makes each sweep conservative.
+        let mut edges = vec![usize::MAX; self.words.len()];
+        for (k, br) in self.patches.iter().enumerate() {
+            if let Some(e) = edges.get_mut(br.word_idx) { *e = k; }
+        }
+        let mut incoming = vec![u32::MAX; self.words.len()];
+        for sweep in 0..3 {
+            if sweep == 2 {
+                self.shorten_addresses(targets, &protected, remove);
+            }
+            let mut live = u32::MAX;
+            for (i, &w) in self.words.iter().enumerate().rev() {
+                let rd = w & 31;
+                let bit = 1u32 << rd;
+                let u = usage(w);
+                if let Some(br) = self.patches.get(edges.get(i).copied().unwrap_or(usize::MAX)) {
+                    let dest = self.labels.get(br.label).copied().flatten().unwrap_or(usize::MAX);
+                    let other = incoming.get(dest).copied().unwrap_or(u32::MAX);
+                    live = match br.kind {
+                        BranchKind::B => other,
+                        BranchKind::Cond(_) | BranchKind::Flags(_) => live | other,
+                        BranchKind::Cbz(r) | BranchKind::Cbnz(r) => live | other | (1u32 << (r & 31)),
+                        BranchKind::Test(_) => live | other | 1,
+                        BranchKind::Adr(_) => u32::MAX,
+                    };
+                } else if protected.get(i).copied().unwrap_or(true) || u == 0 {
+                    live = u32::MAX;
+                } else if !remove.get(i).copied().unwrap_or(true) {
+                    if rd != XZR && (w == mov_reg(rd, rd) || (live & bit == 0
+                        && (pure(w) || folded.get(i).copied().unwrap_or(false)))) {
+                        if let Some(x) = remove.get_mut(i) { *x = true; }
+                    } else {
+                        if rd != XZR && u & DEST != 0 { live &= !bit; }
+                        if u & LEFT != 0 { live |= 1u32 << ((w >> 5) & 31); }
+                        if u & RIGHT != 0 { live |= 1u32 << ((w >> 16) & 31); }
+                        if u & DATA != 0 { live |= bit; }
+                    }
+                }
+                if let Some(mask) = incoming.get_mut(i) { *mask = live; }
+            }
+        }
+    }
+
+    // W writes clear the high half. Remove a following zero extension only
+    // when the producer and consumer use the very same physical register.
+    #[partial]
+    pub(super) fn narrow_results(&mut self, targets: &[bool], remove: &mut [bool]) {
+        let mut fixed = vec![false; self.words.len()];
+        for f in &self.fixups {
+            if let Some(x) = fixed.get_mut(f.word_idx) { *x = true; }
+            if let Some(x) = fixed.get_mut(f.word_idx.wrapping_add(1)) { *x = true; }
+        }
+        let mut previous = usize::MAX;
+        for i in 0..self.words.len() {
+            if fixed.get(i).copied().unwrap_or(true) { previous = usize::MAX; continue; }
+            if targets.get(i).copied().unwrap_or(true) { previous = usize::MAX; }
+            if remove.get(i).copied().unwrap_or(true) { continue; }
+            let Some(&w) = self.words.get(i) else { break; };
+            let d = w & 31;
+            if d != XZR && w == ubfm64(d, d, 0, 31) {
+                if let Some(a) = self.words.get_mut(previous) {
+                    if *a & 31 == d {
+                        if let Some(small) = word_form(*a) {
+                            *a = small;
+                            if let Some(flag) = remove.get_mut(i) { *flag = true; }
+                            continue;
+                        }
+                    }
+                }
+            }
+            previous = i;
+        }
+    }
+
+    // After removing intermediate joins, a load may immediately follow the
+    // adds that address its last byte. Cancel those against its displacement.
+    #[partial]
+    fn shorten_addresses(&mut self, targets: &[bool], protected: &[bool], remove: &[bool]) {
+        for i in 0..self.words.len() {
+            let Some(&w) = self.words.get(i) else { continue; };
+            if w & 0x3fe0_0c00 != 0x3840_0000 || remove.get(i).copied().unwrap_or(true)
+                || protected.get(i).copied().unwrap_or(true) { continue; }
+            let mut delta = ((w >> 12) & 511) as i64;
+            if delta < 256 { continue; }
+            delta = delta.wrapping_sub(512);
+            let mut base = (w >> 5) & 31;
+            if base == SP { continue; }
+            let mut j = i;
+            while j != 0 && !targets.get(j).copied().unwrap_or(true) {
+                j = j.wrapping_sub(1);
+                if protected.get(j).copied().unwrap_or(true) { break; }
+                if remove.get(j).copied().unwrap_or(false) { continue; }
+                let Some(&a) = self.words.get(j) else { break; };
+                if a & 0xffc0_001f != add_imm(base, 0, 0) { break; }
+                base = (a >> 5) & 31;
+                delta = delta.wrapping_add(((a >> 10) & 4095) as i64);
+                if base == SP || delta > 255 { break; }
+                // An in-place add overwrote the old value. Only use a distinct,
+                // still available source after traversing the whole chain.
+                if base == (w >> 5) & 31 { continue; }
+                if let Some(insn) = self.words.get_mut(i) {
+                    *insn = ldur(Width::from_bytes(1u64 << (w >> 30)), w & 31, base, delta);
+                }
+                break;
+            }
+        }
+    }
+}
+
+fn word_form(w: u32) -> Option<u32> {
+    match w & 0xffe0_fc00 {
+        0x8b00_0000 | 0xcb00_0000 | 0x8a00_0000 | 0xaa00_0000 | 0xca00_0000
+        | 0x9b00_7c00 => return Some(w & 0x7fff_ffff),
+        _ => {}
+    }
+    if w & 0xff80_0000 == 0x9100_0000 || w & 0xff80_0000 == 0xd100_0000 {
+        return Some(w & 0x7fff_ffff);
+    }
+    let shift = 64u32.wrapping_sub((w >> 16) & 63);
+    if shift < 32 && w == lsl_imm(w & 31, (w >> 5) & 31, shift) {
+        return Some(w & 0x7f9f_7fff);
+    }
+    None
+}

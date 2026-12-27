@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Copy propagation inside straight-line stretches. Unknown encodings and
-// branch targets end a stretch. Only a register-to-register MOV can be erased.
+// branch targets end a stretch. The wide pass removes dead expressions
+// and the select pass handles small diamonds after compaction.
 mod doubles;
+mod wide;
+mod select;
 
 use super::{BranchKind, BranchPatch, CodeBuf};
 use crate::arm64::*;
@@ -15,6 +18,7 @@ const COPY: u32 = 16;
 const NO_GPR: u32 = 32;
 
 fn fields(w: u32) -> u32 {
+    if w & 0xffff_fc00 == clz(0, 0) || w & 0xffff_fc00 == rbit(0, 0) { return DEST | LEFT; }
     if w & 0xffe0_ffe0 == mov_reg(0, 0) { return DEST | RIGHT | COPY; }
     // The first source of an add/sub immediate can be SP. Never redirect SP or XZR.
     if w & 0x1f80_0000 == 0x1100_0000 || w & 0x7f80_0000 == 0x5300_0000
@@ -67,6 +71,14 @@ fn result_bits(w: u32, regs: &[Value], start: usize) -> u32 {
         return known_bits(regs, (w >> 16) & 31, start);
     }
     if w & 0xffff_0fe0 == 0x9a9f_07e0 { return 1; }
+    if w & 0xffff_fc00 == clz(0, 0) { return 7; }
+    if w & 0xffff_fc00 == 0x1e26_0000 { return 32; }
+    if w & 0xffe0_fc00 == orr_reg(0, 0, 0) || w & 0xffe0_fc00 == eor_reg(0, 0, 0) {
+        return known_bits(regs, (w >> 5) & 31, start).max(known_bits(regs, (w >> 16) & 31, start));
+    }
+    if w & 0xffc0_fc00 == 0xd340_fc00 {
+        return known_bits(regs, (w >> 5) & 31, start).saturating_sub((w >> 16) & 63);
+    }
     if w & 0xffff_0000 == 0xd340_0000 { return ((w >> 10) & 63).wrapping_add(1); }
     if w & 0x3fe0_0c00 == 0x3840_0000 || w & 0x3fc0_0000 == 0x3940_0000 {
         return 8 << (w >> 30);
@@ -101,6 +113,14 @@ fn operand(w: u32, shift: u32, regs: &mut [Value], start: usize) -> u32 {
 impl CodeBuf {
     #[partial]
     pub fn simplify_copies(&mut self) {
+        // The first pass creates moves and exposes narrower operands. Revisit
+        // those after compaction so that the usual copy rules can consume them.
+        self.copy_pass(false);
+        self.copy_pass(true);
+    }
+
+    #[partial]
+    fn copy_pass(&mut self, final_pass: bool) {
         let mut regs = [Value { set: 0, source: XZR, discardable: false, bits: 64 }; 32];
         let mut targets = vec![false; self.words.len()];
         for label in &self.labels {
@@ -154,8 +174,17 @@ impl CodeBuf {
                 }
             }
         }
+        self.combine_loads(&targets, &mut remove);
+        if final_pass { self.narrow_results(&targets, &mut remove); }
         self.fold_tests(&targets, &mut remove);
         self.fold_branches(&targets, &mut remove);
+        self.compact(&remove);
+        if !final_pass { self.select_values(); }
+        if final_pass && doubles >= 2 { self.keep_doubles(); }
+    }
+
+    #[partial]
+    fn compact(&mut self, remove: &[bool]) {
         let mut now = Vec::with_capacity(self.words.len().wrapping_add(1));
         let mut out = Vec::with_capacity(self.words.len());
         for (pc, &word) in self.words.iter().enumerate() {
@@ -165,7 +194,6 @@ impl CodeBuf {
         now.push(out.len());
         self.reindex(&now);
         self.words = out;
-        if doubles >= 2 { self.keep_doubles(); }
     }
 
     /// CSET encodes the inverse condition. When the next instruction consumes

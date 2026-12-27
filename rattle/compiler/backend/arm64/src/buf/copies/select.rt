@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! If-convert small register and stack-slot diamonds after copy propagation.
+use super::{BranchKind, CodeBuf};
+use crate::arm64::*;
+
+fn condition(k: BranchKind) -> Option<u32> {
+    match k {
+        BranchKind::Cond(c) => Some(c.code()),
+        BranchKind::Flags(bits) if bits < 14 => Some(bits),
+        _ => None,
+    }
+}
+
+fn select(rd: u32, yes: u32, no: u32, code: u32) -> u32 {
+    csel(rd, yes, no, Cond::Eq) | (code << 12)
+}
+
+impl CodeBuf {
+    fn diamond(&self, k: usize, entries: &[usize], fixed: &[bool]) -> Option<(usize, u32, u32, u32)> {
+        let br = *self.patches.get(k)?;
+        let code = condition(br.kind)?;
+        let jump = *self.patches.get(k.wrapping_add(1))?;
+        let BranchKind::B = jump.kind else { return None; };
+        let pc = br.word_idx;
+        let alt = (*self.labels.get(br.label)?)?;
+        let end = (*self.labels.get(jump.label)?)?;
+        if jump.word_idx != pc.wrapping_add(2) || alt != pc.wrapping_add(3)
+            || (end != alt.wrapping_add(1) && end != alt.wrapping_add(2)) { return None; }
+        // Only the two branches being replaced may enter this sequence.
+        for i in pc..=end {
+            if *fixed.get(i)? { return None; }
+            if i != pc && *entries.get(i)? != (if i == alt || i == end { 1 } else { 0 }) {
+                return None;
+            }
+        }
+        let a = *self.words.get(pc.wrapping_add(1))?;
+        let b = *self.words.get(alt)?;
+        let x = *self.words.get(end.wrapping_sub(1))?;
+        let next = *self.words.get(end)?;
+        // if cond { t = 0; d = t } else { d = s }. Preserve t on the false path.
+        let t = b & 31;
+        let d = a & 31;
+        let s = (a >> 16) & 31;
+        if end == alt.wrapping_add(2) && a == mov_reg(d, s) && b == movz(t, 0, 0)
+            && x == mov_reg(d, t) && t != XZR && d != XZR && d != t {
+            return Some((end, select(d, XZR, s, code), select(t, XZR, t, code), NOP));
+        }
+        // Both arms store to the same SP-relative slot and immediately reload
+        // it. Select into the reload destination, retaining the observable store.
+        let slot = a & !31u32;
+        let dst = next & 31;
+        if dst == XZR || slot != x & !31u32 || next != (slot | 0x0040_0000 | dst)
+            || a & 0xbfc0_03e0 != 0xb900_03e0 { return None; }
+        let mut first = NOP;
+        if end == alt.wrapping_add(2) {
+            // Speculate only an ordinary load fully inside this fixed frame.
+            let offset = (((b >> 10) & 4095) as u64) << (b >> 30);
+            if self.variable_sp || b & 0xffc0_03e0 != (a & 0xffc0_03e0 | 0x0040_0000)
+                || t != dst || t == d || x & 31 != t
+                || offset.wrapping_add(1u64 << (b >> 30)) > self.frame { return None; }
+            first = b;
+        }
+        let mut choice = select(dst, x & 31, d, code);
+        if a >> 30 == 2 { choice &= 0x7fff_ffff; }
+        Some((end.wrapping_add(1), first, choice, slot | dst))
+    }
+
+    #[partial]
+    pub(super) fn select_values(&mut self) {
+        let mut entries = vec![0usize; self.words.len()];
+        let mut fixed = vec![false; self.words.len()];
+        for patch in &self.patches {
+            if let Some(Some(i)) = self.labels.get(patch.label) {
+                if let Some(n) = entries.get_mut(*i) { *n = n.wrapping_add(1); }
+            }
+        }
+        for f in &self.fixups {
+            if let Some(x) = fixed.get_mut(f.word_idx) { *x = true; }
+            if let Some(x) = fixed.get_mut(f.word_idx.wrapping_add(1)) { *x = true; }
+        }
+        let mut remove = vec![false; self.words.len()];
+        let mut kept = Vec::with_capacity(self.patches.len());
+        let mut k = 0usize;
+        while let Some(&br) = self.patches.get(k) {
+            if let Some((end, first, second, third)) = self.diamond(k, &entries, &fixed) {
+                for i in br.word_idx..end {
+                    let insn = match i.wrapping_sub(br.word_idx) {
+                        0 => first,
+                        1 => second,
+                        2 => third,
+                        _ => NOP,
+                    };
+                    if let Some(w) = self.words.get_mut(i) { *w = insn; }
+                    if let Some(flag) = remove.get_mut(i) { *flag = insn == NOP; }
+                }
+                k = k.wrapping_add(2);
+            } else {
+                kept.push(br);
+                k = k.wrapping_add(1);
+            }
+        }
+        if kept.len() == self.patches.len() { return; }
+        self.patches = kept;
+        self.compact(&remove);
+    }
+}
