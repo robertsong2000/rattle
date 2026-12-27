@@ -7,6 +7,7 @@ mod doubles;
 mod wide;
 mod late;
 mod trace;
+mod schedule;
 mod select;
 
 use super::{BranchKind, BranchPatch, CodeBuf};
@@ -161,6 +162,16 @@ impl CodeBuf {
         self.fold_offsets();
         self.fold_pairs();
         self.loop_layout();
+        self.schedule_loops();
+        self.thread_tests();
+        self.defer_moves();
+        self.issue_lookups();
+        self.fold_index();
+        self.join_window();
+        self.rotate_countdown();
+        self.fold_windows();
+        self.byte_branches();
+        self.bias_tables();
     }
 
     #[partial]

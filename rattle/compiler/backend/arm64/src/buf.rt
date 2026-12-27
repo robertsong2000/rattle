@@ -83,6 +83,7 @@ enum BranchKind {
     Cond(Cond),
     Cbz(u32),
     Cbnz(u32),
+    ByteHigh(u32),
     /// A MIR conditional consumes X0. Neither successor relies on this scratch value.
     Test(bool),
     Flags(u32),
@@ -234,6 +235,7 @@ impl CodeBuf {
                         BranchKind::Cond(c) => b_cond(c, delta_words),
                         BranchKind::Cbz(rt) => cbz(rt, delta_words),
                         BranchKind::Cbnz(rt) => cbnz(rt, delta_words),
+                        BranchKind::ByteHigh(rt) => 0x3738_0000 | (((delta_words as u32) & 0x3fff)<<5) | rt,
                         BranchKind::Test(true) => cbnz(X0, delta_words),
                         BranchKind::Test(false) => cbz(X0, delta_words),
                         BranchKind::Flags(bits) => b_cond(Cond::Eq, delta_words) | bits,

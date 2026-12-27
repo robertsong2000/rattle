@@ -281,7 +281,7 @@ impl CodeBuf {
                     live = match br.kind {
                         BranchKind::B => other,
                         BranchKind::Cond(_) | BranchKind::Flags(_) => live | other,
-                        BranchKind::Cbz(r) | BranchKind::Cbnz(r) => live | other | (1u32 << (r & 31)),
+                        BranchKind::Cbz(r) | BranchKind::Cbnz(r) | BranchKind::ByteHigh(r) => live | other | (1u32 << (r & 31)),
                         BranchKind::Test(_) => live | other | 1,
                         BranchKind::Adr(_) => u32::MAX,
                     };

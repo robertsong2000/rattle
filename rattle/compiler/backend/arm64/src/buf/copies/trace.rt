@@ -6,7 +6,7 @@ use super::{BranchKind,CodeBuf,DATA,DEST,LEFT,RIGHT};
 use super::wide::usage;
 use crate::arm64::*;
 
-fn effects(w: u32) -> (u32,u32) {
+pub(super) fn effects(w: u32) -> (u32,u32) {
     let d = 1u32 << (w & 31);
     let a = 1u32 << ((w>>5)&31);
     let b = 1u32 << ((w>>16)&31);
@@ -45,6 +45,9 @@ impl CodeBuf {
                 if let Some(t) = fixed.get_mut(f.word_idx.wrapping_add(k)) { *t = true; }
             }
         }
+        // Like the earlier wide pass, distinguish an indirect aggregate
+        // return. Only the result area is observable on that return.
+        let indirect=self.words.iter().take(16).any(|&w| w==stur(Width::B64,RES_REG,FP,-8));
         for _ in 0..16 {
             let mut next = u32::MAX;
             let mut changed = false;
@@ -55,7 +58,7 @@ impl CodeBuf {
                     next = match p.kind {
                         BranchKind::B => edge,
                         BranchKind::Test(_) => next | edge | 1,
-                        BranchKind::Cbz(r) | BranchKind::Cbnz(r) => next | edge | (1u32<<(r&31)),
+                        BranchKind::Cbz(r) | BranchKind::Cbnz(r) | BranchKind::ByteHigh(r) => next | edge | (1u32<<(r&31)),
                         BranchKind::Adr(_) => u32::MAX,
                         _ => next | edge,
                     };
@@ -64,9 +67,12 @@ impl CodeBuf {
                 } else if fixed.get(pc).copied().unwrap_or(true) {
                     next = u32::MAX;
                 } else {
-                    if w == RET { next = 0; }
-                    let (uses,defs) = effects(w);
-                    next = uses | (next & !defs);
+                    if w==RET {
+                        next=if indirect {0xfffc_0000} else {0xfffc_0003};
+                    } else {
+                        let (uses,defs) = effects(w);
+                        next = uses | (next & !defs);
+                    }
                 }
                 if let Some(t) = live.get_mut(pc) {
                     if *t != next { *t = next; changed = true; }
@@ -106,7 +112,7 @@ impl CodeBuf {
                 }
             }
             if free == 0 { continue; }
-            let mut loads = Vec::new();
+            let mut loads:Vec<(usize,u32,u32)> = Vec::new();
             let mut skip = vec![false;self.words.len()];
             for pc in top..end.min(top.wrapping_add(12)) {
                 if free == 0 { break; }
@@ -123,6 +129,28 @@ impl CodeBuf {
                 let bit = 1u32<<reg;
                 if uses == u32::MAX || uses & bit == 0 || !matches!(b & 0xffe0_fc1f,0xeb00_001f | 0xfa40_9002)
                     && b & 0x3fe0_ec00 != 0x3860_6800 { continue; }
+                // Keep the original destination if this is its sole
+                // definition, reached on every entry before any use.
+                let mut same=true;
+                for j in top..end {
+                    if j==pc { continue; }
+                    if edge.get(j).copied().unwrap_or(true) {
+                        if j<pc { same=false; break; }
+                        continue;
+                    }
+                    if loads.iter().any(|&(k,_,_)| k==j) { continue; }
+                    let Some(&orig)=self.words.get(j) else { return; };
+                    let mut rewritten=orig;
+                    for &(k,_,replacement) in &loads {
+                        if k.wrapping_add(1)==j { rewritten=replacement; }
+                    }
+                    let (read,write)=effects(rewritten);
+                    if write&bit!=0 || j<pc && read&bit!=0 { same=false; break; }
+                }
+                if same {
+                    loads.push((pc,a,b));
+                    continue;
+                }
                 if live.get(next.wrapping_add(1)).copied().unwrap_or(u32::MAX) & bit & !defs != 0 { continue; }
                 let r = free.trailing_zeros();
                 free &= !(1u32<<r);
