@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use core::simd::prelude::{SimdPartialEq, u8x32};
+use std::io::{self, Read, Write};
+
+#[inline(always)]
+fn read16(s: &[u8], pos: usize) -> u16 {
+    let a = s.split_at(pos).1;
+    a[0] as u16 | ((a[1] as u16) << 8)
+}
+
+#[inline(always)]
+fn read32(s: &[u8], pos: usize) -> u32 {
+    let a = s.split_at(pos).1;
+    read16(a, 0) as u32 | ((read16(a, 2) as u32) << 16)
+}
+
+#[inline(always)]
+fn read64(s: &[u8], pos: usize) -> u64 {
+    let a = s.split_at(pos).1;
+    read32(a, 0) as u64 | ((read32(a, 4) as u64) << 32)
+}
+
+fn main() {
+    let mut data = Vec::new();
+    io::stdin().read_to_end(&mut data).unwrap();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i + 8 <= data.len() {
+        let word = read64(&data, i);
+        let x = read32(&data, i);
+        let y = read32(&data, i + 4);
+        let t = if x > y { x } else { y };
+        let k = if x < 0x80000000 { x } else { 0 };
+        let a = data[i];
+        let old = data[i + 1];
+        data[i + 1] = old ^ 0x55;
+        let pair = a as u16 | ((data[i + 1] as u16) << 8);
+        data[i + 1] = old;
+        let mixed = (t.wrapping_add(k) << 3) ^ (x >> 11) ^ (y & 0xffff);
+        out.extend_from_slice(&word.to_le_bytes());
+        out.extend_from_slice(&mixed.to_le_bytes());
+        out.extend_from_slice(&pair.to_le_bytes());
+        // Non-adjacent bytes must never become a contiguous halfword load.
+        out.extend_from_slice(&(a as u16 | ((data[i + 3] as u16) << 8)).to_le_bytes());
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j + 64 <= data.len() {
+        let a = u8x32::from_slice(data.split_at(j).1.split_at(32).0);
+        let b = u8x32::from_slice(data.split_at(j + 32).1.split_at(32).0);
+        out.extend_from_slice(&(a.simd_eq(b).to_bitmask() as u32).to_le_bytes());
+        out.extend_from_slice(&(a.simd_ne(b).to_bitmask() as u32).to_le_bytes());
+        j += 1;
+    }
+    io::stdout().write_all(&out).unwrap();
+}
