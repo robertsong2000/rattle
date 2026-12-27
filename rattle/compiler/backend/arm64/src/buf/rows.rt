@@ -152,21 +152,25 @@ impl Rows {
         out.push(NOP);
         out.push(mov_reg(a,self.base));
         out.push(lsr_imm(r,n,3));
-        for d in 0u32..6 { out.push(0x4f00_0400|d); }
+        // Separate prefix accumulators avoid the two long UADALP
+        // recurrence chains. Combine only after the counted loop.
+        for d in 0u32..8 { out.push(0x4f00_0400|d); }
         let top = out.len();
         out.push(0xacc2_4410 | (a<<5)); // LDP Q16,Q17,[a],#64
         out.push(0xad7f_4c12 | (a<<5)); // LDP Q18,Q19,[a,#-32]
         for k in 0u32..4 {
-            out.push(0x6e60_6804 | (k<<5) | (k&1)); // UADALP
+            out.push(0x6e60_6804 | (k<<5) | k); // UADALP
             out.push(0x2e30_1000 | ((k&1)<<30) | ((k>>1)<<16) | (k<<5) | k);
         }
         for k in 0u32..4 {
-            out.push(0x6e60_6804 | (k<<5) | (k&1));
+            out.push(0x6e60_6804 | (k<<5) | k);
             out.push(0x2e32_1000 | ((k&1)<<30) | ((k>>1)<<16) | (k<<5) | k);
         }
         out.push(0xf100_0400|(r<<5)|r); // SUBS
         out.push(b_cond(Cond::Ne,(top as i64).wrapping_sub(out.len() as i64)));
-        out.push(0x4ea5_8484);
+        out.push(0x4ea5_8484); // ADD V4.4S,V4.4S,V5.4S
+        out.push(0x4ea7_84c6); // ADD V6.4S,V6.4S,V7.4S
+        out.push(0x4ea6_8484);
         out.push(0x4f25_5484); // SHL V4.4S,#5
         out.push(0x4f00_0405);
         out.push(movz(a,0x0708,0));

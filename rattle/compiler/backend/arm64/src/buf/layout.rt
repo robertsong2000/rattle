@@ -56,3 +56,62 @@ impl CodeBuf {
         self.words = out;
     }
 }
+
+impl CodeBuf {
+    // A conditional skipping a short panic path should fall through
+    // on success. Relocate only complete, trap-terminated blocks before
+    // resolving labels. Avoid all raw PC-relative branches (including
+    // vector prefixes), jump tables and functions near short-branch limits.
+    #[partial]
+    pub fn outline_checks(&mut self) {
+        let n=self.words.len();
+        if n>8000 || self.relocatable || self.variable_sp
+            || self.words.last().copied()!=Some(RET)
+            || self.patches.iter().any(|p|matches!(p.kind,BranchKind::Adr(_)))
+            || self.words.iter().any(|&w| w&0x7c00_0000==0x1400_0000
+                || w&0xff00_0000==0x5400_0000 || w&0x7c00_0000==0x3400_0000
+                || w&0x1f00_0000==0x1000_0000 || w&0x3b00_0000==0x1800_0000) {return;}
+        let mut cold=vec![false;n];
+        let mut edits=Vec::new();
+        for (k,p) in self.patches.iter().enumerate() {
+            let inverse=match p.kind {
+                BranchKind::Flags(c) if c<14 =>BranchKind::Flags(c^1),
+                BranchKind::Cond(c)=>BranchKind::Cond(c.invert()),
+                BranchKind::Cbz(r)=>BranchKind::Cbnz(r),
+                BranchKind::Cbnz(r)=>BranchKind::Cbz(r),
+                BranchKind::Test(nz)=>BranchKind::Test(!nz),
+                _=>continue,
+            };
+            let first=p.word_idx.wrapping_add(1);
+            let Some(Some(end))=self.labels.get(p.label).copied() else {continue;};
+            if end<=first || end>first.wrapping_add(40) || end>=n
+                || self.words.get(end.wrapping_sub(1)).copied()!=Some(brk(3))
+                || self.patches.get(k.wrapping_add(1)).map(|q|q.word_idx<end).unwrap_or(false)
+                || self.fixups.iter().any(|f| f.word_idx.wrapping_add(1)==first || f.word_idx.wrapping_add(1)==end)
+                || !self.patches.iter().any(|q| q.word_idx>=end &&
+                    self.labels.get(q.label).copied().flatten().map(|h|h<first).unwrap_or(false)) {continue;}
+            for pc in first..end {if let Some(x)=cold.get_mut(pc){*x=true;}}
+            edits.push((k,first,inverse));
+        }
+        if edits.is_empty(){return;}
+        let mut now=vec![n;n.wrapping_add(1)];
+        let mut out=Vec::new();
+        for pass in [false,true] {
+            for (i,&w) in self.words.iter().enumerate(){
+                if cold.get(i).copied()!=Some(pass){continue;}
+                if let Some(x)=now.get_mut(i){*x=out.len();}
+                out.push(w);
+            }
+        }
+        for (k,first,inverse) in edits {
+            if let Some(p)=self.patches.get_mut(k){
+                p.kind=inverse;
+                p.label=self.labels.len();
+                self.labels.push(Some(first));
+            }
+        }
+        self.reindex(&now);
+        self.fixups.sort_unstable_by_key(|f|f.word_idx);
+        self.words=out;
+    }
+}

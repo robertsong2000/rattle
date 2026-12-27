@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Vector prefixes for variable length MIR bulk operations. Inputs use
+//! X10..X12. Only use caller-scratch vectors at MIR statement boundaries.
+use super::CodeBuf;
+use crate::arm64::*;
+
+impl CodeBuf {
+    // Use forward copy when dst < src or when dst - src >= count.
+    // All source bytes in a block are loaded before its first store.
+    pub fn stream_move(&mut self) {
+        let forward=self.new_label();
+        let done=self.new_label();
+        self.emit(sub_reg(X14,X10,X11));
+        self.emit(cmp_reg(X14,X12));
+        self.b_cond(Cond::Hs,forward);
+        self.emit(add_reg(X10,X10,X12));
+        self.emit(add_reg(X11,X11,X12));
+        let back=self.new_label();
+        let tail=self.new_label();
+        let last=self.new_label();
+        self.bind(back);
+        self.emit(cmp_imm(X12,32));
+        self.b_cond(Cond::Lo,tail);
+        self.emit(sub_imm(X11,X11,32));
+        self.emit(sub_imm(X10,X10,32));
+        self.emit(0xad40_4570);
+        self.emit(0xad00_4550);
+        self.emit(sub_imm(X12,X12,32));
+        self.b(back);
+        self.bind(tail);
+        self.cbz(X12,done);
+        self.bind(last);
+        self.emit(sub_imm(X11,X11,1));
+        self.emit(sub_imm(X10,X10,1));
+        self.emit(ldr_uoff(Width::B8,X9,X11,0));
+        self.emit(str_uoff(Width::B8,X9,X10,0));
+        self.emit(sub_imm(X12,X12,1));
+        self.cbnz(X12,last);
+        self.b(done);
+        self.bind(forward);
+        self.stream_copy();
+        self.bind(done);
+    }
+
+    // No speculation across the tail.
+    pub fn stream_copy(&mut self) {
+        let scalar=self.new_label();
+        let top=self.new_label();
+        self.emit(cmp_imm(X12,64));
+        self.b_cond(Cond::Lo,scalar);
+        self.bind(top);
+        // Load both pairs before updating the destination. Post-index
+        // the last transfer on each side to shorten the loop body.
+        self.emit(0xad41_4d72); // LDP Q18,Q19,[X11,#32]
+        self.emit(0xacc2_4570); // LDP Q16,Q17,[X11],#64
+        self.emit(0xad01_4d52); // STP Q18,Q19,[X10,#32]
+        self.emit(0xac82_4550); // STP Q16,Q17,[X10],#64
+        self.emit(sub_imm(X12,X12,64));
+        self.emit(cmp_imm(X12,64));
+        self.b_cond(Cond::Hs,top);
+        self.bind(scalar);
+        // Handle a 32..63 byte remainder without another four scalar trips.
+        let short=self.new_label();
+        self.emit(cmp_imm(X12,32));
+        self.b_cond(Cond::Lo,short);
+        self.emit(0xacc1_4570); // LDP Q16,Q17,[X11],#32
+        self.emit(0xac81_4550); // STP Q16,Q17,[X10],#32
+        self.emit(sub_imm(X12,X12,32));
+        self.bind(short);
+        self.emit_memcpy_up(X10,X11,X12);
+    }
+
+    pub fn stream_fill(&mut self) {
+        let scalar=self.new_label();
+        let top=self.new_label();
+        self.emit(cmp_imm(X12,64));
+        self.b_cond(Cond::Lo,scalar);
+        self.emit(0x4e01_0d70); // DUP V16.16B,W11
+        self.bind(top);
+        self.emit(0xad00_4150); // STP Q16,Q16,[X10]
+        self.emit(0xad01_4150);
+        self.emit(add_imm(X10,X10,64));
+        self.emit(sub_imm(X12,X12,64));
+        self.emit(cmp_imm(X12,64));
+        self.b_cond(Cond::Hs,top);
+        self.bind(scalar);
+        self.emit_memset(X10,X11,X12);
+    }
+}

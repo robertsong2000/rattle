@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Reuse a live register for an address derived twice from one frame load.
+//! Restrict to identical indexed forms in the same basic block.
+use super::{BranchKind,CodeBuf};
+use crate::arm64::*;
+
+impl CodeBuf {
+    #[partial]
+    pub(super) fn reuse_index(&mut self) {
+        if self.variable_sp || self.relocatable || self.words.len()>8192
+            || self.patches.iter().any(|p| matches!(p.kind,BranchKind::Adr(_))) {return;}
+        let mut cuts=vec![false;self.words.len()];
+        for p in &self.patches {
+            if let Some(t)=cuts.get_mut(p.word_idx){*t=true;}
+            if let Some(Some(j))=self.labels.get(p.label) {
+                if let Some(t)=cuts.get_mut(*j){*t=true;}
+            }
+        }
+        for f in &self.fixups {
+            for d in 0..2 {if let Some(t)=cuts.get_mut(f.word_idx.wrapping_add(d)){*t=true;}}
+        }
+        let mut drop=vec![false;self.words.len()];
+        for i in 0..self.words.len().saturating_sub(3) {
+            let j=i.wrapping_add(4);
+            if cuts.get(i..j).map(|s|s.iter().any(|&v|v)).unwrap_or(true) {continue;}
+            let Some(s)=self.words.get(i..j) else {break;};
+            let [a,b,c,d]=s else {continue;};
+            if !matches!(crate::buf::promote::access(*a,self.frame),Some((_,true,3)))
+                || a&!31u32!=c&!31u32 || b&0xffe0_0000!=0x8b00_0000
+                || (b>>5)&31!=a&31 || (d>>5)&31!=c&31 || b&!1023u32!=d&!1023u32 {continue;}
+            let first=b&31;
+            let second=c&31;
+            let idx=(b>>16)&31;
+            if second!=d&31 || first>=FP || second>=FP || a&31>=FP
+                || idx==a&31 || idx==first || idx==second {continue;}
+            if let Some(t)=drop.get_mut(i.wrapping_add(2)){*t=true;}
+            if let Some(t)=self.words.get_mut(j.wrapping_sub(1)){*t=mov_reg(second,first);}
+            if let Some(t)=cuts.get_mut(j.wrapping_sub(1)){*t=true;}
+        }
+        if drop.iter().any(|&v|v) {self.compact(&drop);}
+    }
+}
+
+impl CodeBuf {
+    // Recycle a dead temporary for the second result of a spill pair.
+    // STR a ; SUB a ; STR a ; LDR a  ->  STR a ; SUB t ; STR t
+    // Both stores are retained; the first home must not alias the second.
+    #[partial]
+    pub(super) fn keep_spills(&mut self) {
+        if self.variable_sp || self.relocatable || self.words.len()>8192
+            || self.patches.iter().any(|p| matches!(p.kind,BranchKind::Adr(_))) {return;}
+        let mut live=Vec::new();
+        let mut drop=vec![false;self.words.len()];
+        for i in 0..self.words.len().saturating_sub(4) {
+            let end=i.wrapping_add(4);
+            let Some([a,b,c,d])=self.words.get(i..end) else {continue;};
+            let reg=a&31;
+            if reg>=FP || a&0xffc0_03e0!=str_uoff(Width::B64,0,SP,0)
+                || c&0xffc0_03ff!=str_uoff(Width::B64,reg,SP,0) || a==c
+                || *d!=(*a|0x0040_0000) || b&0xffe0_fc1f!=sub_reg(reg,0,0)
+                || self.patches.iter().any(|p|p.word_idx>=i && p.word_idx<end)
+                || self.labels.iter().any(|p|matches!(p,Some(k) if *k>i && *k<end))
+                || self.fixups.iter().any(|p|p.word_idx.wrapping_add(1)>=i && p.word_idx<end) {continue;}
+            if live.is_empty() {live=self.trace_live();}
+            let free=0x0003_ffffu32 & !(1u32<<reg) & !live.get(end).copied().unwrap_or(u32::MAX);
+            if free==0 {continue;}
+            let tmp=free.trailing_zeros();
+            let sub=(b&!31u32)|tmp;
+            let store=(c&!31u32)|tmp;
+            if let Some(t)=self.words.get_mut(i.wrapping_add(1)){*t=sub;}
+            if let Some(t)=self.words.get_mut(i.wrapping_add(2)){*t=store;}
+            if let Some(t)=drop.get_mut(i.wrapping_add(3)){*t=true;}
+        }
+        if drop.iter().any(|&v|v) {self.compact(&drop);}
+    }
+
+    // Copy a loop header containing two combined range checks onto
+    // the back edge. The exit keeps the same flags as the original path.
+    #[partial]
+    pub(super) fn guarded_latch(&mut self) {
+        if self.words.len()>8192 || self.variable_sp || self.relocatable
+            || self.patches.iter().any(|p| matches!(p.kind,BranchKind::Adr(_))) {return;}
+        for (idx,&back) in self.patches.iter().enumerate() {
+            if !matches!(back.kind,BranchKind::B) {continue;}
+            let Some(Some(top))=self.labels.get(back.label).copied() else {continue;};
+            let pc=back.word_idx;
+            if pc<=top || pc.wrapping_sub(top)>160 {continue;}
+            let body=top.wrapping_add(3);
+            let Some(&exit)=self.patches.iter().find(|p|p.word_idx==body.wrapping_sub(1)) else {continue;};
+            let Some(&a)=self.words.get(top) else {continue;};
+            let Some(&b)=self.words.get(top.wrapping_add(1)) else {continue;};
+            if a&0xffe0_fc1f!=cmp_reg(0,0) || b&0xffe0_fc1f!=0xfa40_9002
+                || !matches!(exit.kind,BranchKind::Flags(8)|BranchKind::Cond(Cond::Hi))
+                || self.fixups.iter().any(|f|f.word_idx.wrapping_add(1)>=top && f.word_idx<=pc)
+                || self.patches.iter().any(|p|p.word_idx>=top && p.word_idx<body.wrapping_sub(1)) {continue;}
+            let mut out=Vec::new();
+            let mut now=Vec::new();
+            for (j,&op) in self.words.iter().enumerate(){
+                now.push(out.len());
+                if j==pc {out.push(a);out.push(b);out.push(NOP);}
+                out.push(op);
+            }
+            now.push(out.len());
+            self.reindex(&now);
+            let label=self.labels.len();
+            self.labels.push(Some(body));
+            let mut ordered=Vec::new();
+            for (j,&p) in self.patches.iter().enumerate(){
+                if j==idx {
+                    let mut jump=p;
+                    jump.word_idx=pc.wrapping_add(2);
+                    jump.kind=BranchKind::Cond(Cond::Ls);
+                    jump.label=label;
+                    ordered.push(jump);
+                    jump.word_idx=pc.wrapping_add(3);
+                    jump.kind=BranchKind::B;
+                    jump.label=exit.label;
+                    ordered.push(jump);
+                } else {ordered.push(p);}
+            }
+            self.patches=ordered;
+            self.words=out;
+            return;
+        }
+    }
+}
+
+impl CodeBuf {
+    // Defer a single-use shift across independent integer address
+    // operations and vector copies. Fold it into ADD's shifted source.
+    #[partial]
+    pub(super) fn fold_late_shift(&mut self) {
+        if self.words.len()>8192 || self.variable_sp || self.relocatable
+            || self.patches.iter().any(|p|matches!(p.kind,BranchKind::Adr(_))) {return;}
+        let live=self.trace_live();
+        let mut drop=vec![false;self.words.len()];
+        for i in 0..self.words.len() {
+            let Some(&op)=self.words.get(i) else {break;};
+            let src=(op>>5)&31;
+            let tmp=op&31;
+            let bits=(op>>16)&63;
+            if tmp>=FP || src>=FP || bits==0 || op!=lsr_imm(tmp,src,bits) {continue;}
+            for j in i.wrapping_add(1)..self.words.len().min(i.wrapping_add(9)) {
+                let Some(&w)=self.words.get(j) else {break;};
+                if w&0xffff_fc00==add_reg(0,0,tmp) && (w>>5)&31!=tmp {
+                    if (w&31!=tmp && live.get(j.wrapping_add(1)).copied().unwrap_or(u32::MAX)&(1u32<<tmp)!=0)
+                        || self.labels.iter().any(|t|matches!(t,Some(p) if *p>i && *p<=j))
+                        || self.patches.iter().any(|p| p.word_idx>=i && p.word_idx<=j)
+                        || self.fixups.iter().any(|f| f.word_idx.wrapping_add(1)>=i && f.word_idx<=j) {break;}
+                    if let Some(t)=self.words.get_mut(j) {*t=0x8b40_0000|(src<<16)|(bits<<10)|(w&1023);}
+                    if let Some(t)=drop.get_mut(i){*t=true;}
+                    break;
+                }
+                if !matches!(w&0xffe0_fc00,0x8b00_0000|0xcb00_0000)
+                    && !matches!(w&0xffff_fc1f,0xad40_0400|0xad00_0400) {break;}
+                let (uses,defs)=super::trace::effects(w);
+                if (uses|defs)&(1u32<<tmp)!=0 || defs&(1u32<<src)!=0 {break;}
+            }
+        }
+        if drop.iter().any(|&v|v) {self.compact(&drop);}
+    }
+}
+
+impl CodeBuf {
+    // Keep a product in S1 while S0 is reloaded for the following add.
+    // Preserve both GPR results and the original multiply/add rounding.
+    #[partial]
+    pub(super) fn keep_product(&mut self) {
+        if self.words.len()>8192 || self.relocatable || self.variable_sp
+            || self.patches.iter().any(|p|matches!(p.kind,BranchKind::Adr(_))) {return;}
+        let mut drop=vec![false;self.words.len()];
+        for i in 0..self.words.len().saturating_sub(7) {
+            let end=i.wrapping_add(8);
+            let Some([a,b,c,d,e,f,g,h])=self.words.get(i..end) else {break;};
+            let temp=c&31;
+            if *a!=fmul(false,0,0,1) || *b!=fmov_to_gpr(false,X0,0)
+                || *c!=mov_reg(temp,X0) || temp==X0 || temp>=FP
+                || d&0xffc0_03ff!=ldr_uoff(Width::B32,X0,SP,0)
+                || *e!=mov_reg(e&31,X0) || e&31==temp
+                || *f!=fmov_from_gpr(false,0,X0) || *g!=fmov_from_gpr(false,1,temp)
+                || *h!=fadd(false,0,0,1)
+                || self.labels.iter().any(|q|matches!(q,Some(pc) if *pc>i && *pc<end))
+                || self.patches.iter().any(|p|p.word_idx>=i && p.word_idx<end)
+                || self.fixups.iter().any(|p|p.word_idx.wrapping_add(1)>=i && p.word_idx<end) {continue;}
+            if let Some(w)=self.words.get_mut(i) {*w=fmul(false,1,0,1);}
+            if let Some(w)=self.words.get_mut(i.wrapping_add(1)) {*w=fmov_to_gpr(false,X0,1);}
+            if let Some(t)=drop.get_mut(i.wrapping_add(6)){*t=true;}
+        }
+        if drop.iter().any(|&v|v){self.compact(&drop);}
+    }
+}

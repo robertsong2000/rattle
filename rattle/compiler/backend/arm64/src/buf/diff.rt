@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Recognize loops counting unequal bytes in two bounds-checked slices.
+//! Match the entire normal path, following the three success edges over
+//! out-of-line traps. No length, register assignment or PC is preselected.
+use super::{CodeBuf,BranchKind,BranchPatch};
+use crate::arm64::*;
+
+#[derive(Clone, Copy)]
+struct Plan {
+    first:usize, index:u32, total:u32, n:u32, a:u32, b:u32, na:u32, nb:u32,
+}
+
+fn target(buf:&CodeBuf, p:BranchPatch, c:Cond) -> Option<usize> {
+    let bits=match p.kind {
+        BranchKind::Cond(v)=>v.code(),
+        BranchKind::Flags(v)=>v,
+        _=>return None,
+    };
+    if bits!=c.code() {return None;}
+    buf.labels.get(p.label).copied().flatten()
+}
+
+// Only stores of panic metadata to the current frame may be skipped.
+// The final scalar iteration rewrites them even when every byte matches.
+fn check_slice(buf:&CodeBuf, start:usize, p:BranchPatch, idx:u32, addr:u32) -> Option<(usize,u32,u32)> {
+    let end=p.word_idx;
+    let [a,b,c,d,e,f]=buf.words.get(start..end)? else {return None;};
+    let len=(f>>16)&31;
+    if a&31!=addr || b&0xffe0_001f!=movz(X9,0,0) || c&0xffe0_001f!=movk(X9,0,2)
+        || d&31!=X9 || *e!=mov_reg(X1,len) || *f!=cmp_reg(idx,len) {return None;}
+    for &w in [a,d] {
+        if w&0xffc0_03e0!=str_uoff(Width::B64,0,SP,0)
+            || (((w>>10)&4095) as u64).wrapping_mul(8).wrapping_add(8)>buf.frame {return None;}
+    }
+    let dest=target(buf,p,Cond::Lo)?;
+    if dest<=end {return None;}
+    let op=*buf.words.get(dest)?;
+    let ptr=(op>>5)&31;
+    if op&!31u32!=(0x3860_6800|(idx<<16)|(ptr<<5)) {return None;}
+    Some((dest,len,ptr))
+}
+
+#[partial]
+fn parse(buf:&CodeBuf, edges:&[BranchPatch]) -> Option<Plan> {
+    let &[exit,left,right,equal,ok,back]=edges else {return None;};
+    if !matches!(back.kind,BranchKind::B) {return None;}
+    let first=(*buf.labels.get(back.label)?)?;
+    if first<2 || exit.word_idx!=first.wrapping_add(2)
+        || target(buf,exit,Cond::Hs)?!=back.word_idx.wrapping_add(1)
+        || target(buf,equal,Cond::Eq)?!=first {return None;}
+    let [zero,init,set,cmp,_,capture,inc,info]=buf.words.get(first.wrapping_sub(2)..first.wrapping_add(6))?
+        else {return None;};
+    let total=zero&31;
+    let index=init&31;
+    let n=(set>>16)&31;
+    let idx=capture&31;
+    let addr=info&31;
+    if *zero!=movz(total,0,0) || *init!=movz(index,0,0) || *set!=mov_reg(X1,n)
+        || *cmp!=cmp_reg(index,n) || *capture!=mov_reg(idx,index) || *inc!=add_imm(index,index,1) {return None;}
+    let (ld1,na,a)=check_slice(buf,first.wrapping_add(5),left,idx,addr)?;
+    let (ld2,nb,b)=check_slice(buf,ld1.wrapping_add(1),right,idx,addr)?;
+    let byte=*buf.words.get(ld1)?&31;
+    let mut used=1u32|(1u32<<X1)|(1u32<<X9);
+    for r in [total,index,idx,byte] {
+        if r>=FP || used&(1u32<<r)!=0 {return None;}
+        used|=1u32<<r;
+    }
+    for r in [n,addr,a,b,na,nb] {
+        if r>=FP || used&(1u32<<r)!=0 {return None;}
+    }
+    let tail=[ubfm64(X0,byte,0,7),cmp_reg(X0,X9),NOP,mov_reg(X0,total),
+        0xb27f_7be1,movk(X1,65535,2),movk(X1,65535,3),cmp_reg(X0,X1)];
+    if *buf.words.get(ld2)?&31!=X9 || ld2.wrapping_add(3)!=equal.word_idx
+        || buf.words.get(ld2.wrapping_add(1)..ok.word_idx)?!=tail.as_slice()
+        || target(buf,ok,Cond::Ls)?!=back.word_idx.wrapping_sub(1)
+        || ok.word_idx>=back.word_idx.wrapping_sub(1)
+        || *buf.words.get(back.word_idx.wrapping_sub(1))?!=add_imm(total,total,1) {return None;}
+    // No relocation on the normal path. External branches into the
+    // scalar body continue to land on the original scalar instructions.
+    if buf.labels.iter().any(|d|*d==Some(first.wrapping_sub(1))) {return None;}
+    for f in &buf.fixups {
+        let pc=f.word_idx;
+        if pc.wrapping_add(1)<first.wrapping_sub(2) || pc>back.word_idx {continue;}
+        if !(pc>left.word_idx && pc.wrapping_add(1)<ld1
+            || pc>right.word_idx && pc.wrapping_add(1)<ld2
+            || pc>ok.word_idx && pc.wrapping_add(2)<back.word_idx) {return None;}
+    }
+    Some(Plan{first,index,total,n,a,b,na,nb})
+}
+
+impl Plan {
+    #[partial]
+    fn emit(self,out:&mut Vec<u32>) {
+        let mut fallback=Vec::new();
+        out.push(cmp_imm(self.n,32));
+        fallback.push((out.len(),Cond::Ls));out.push(NOP);
+        for len in [self.na,self.nb] {
+            out.push(cmp_reg(self.n,len));
+            fallback.push((out.len(),Cond::Hi));out.push(NOP);
+        }
+        // Dynamic no-alias check against [SP, FP). X1 is killed on entry.
+        for src in [self.a,self.b] {
+            out.push(cmp_reg(src,FP));
+            out.push(b_cond(Cond::Hs,5));
+            out.push(0xeb20_63e1|(src<<16)); // SUBS X1,SP,src,UXTX
+            fallback.push((out.len(),Cond::Lo));out.push(NOP);
+            out.push(cmp_reg(X1,self.n));
+            fallback.push((out.len(),Cond::Lo));out.push(NOP);
+        }
+        let loop_pc=out.len();
+        out.push(add_reg(X0,self.a,self.index));
+        out.push(add_reg(X1,self.b,self.index));
+        out.push(0xad40_4410); // LDP Q16,Q17,[X0]
+        out.push(0xad40_4c32); // LDP Q18,Q19,[X1]
+        out.push(0x6e32_8e10); // CMEQ V16.16B,V16.16B,V18.16B
+        out.push(0x6e33_8e31);
+        out.push(0x4e31_8610); // ADD V16.16B,V16.16B,V17.16B
+        out.push(0x4e31_ba10); // ADDV B16,V16.16B
+        out.push(0x4e01_2e00); // SMOV X0,V16.B[0] in [-32,0]
+        out.push(add_imm(self.index,self.index,32));
+        out.push(add_imm(self.total,self.total,32));
+        out.push(add_reg(self.total,self.total,X0));
+        out.push(sub_reg(X1,self.n,self.index));
+        out.push(cmp_imm(X1,32));
+        out.push(b_cond(Cond::Hi,(loop_pc as i64).wrapping_sub(out.len() as i64)));
+        for (pos,cond) in fallback {
+            let delta=out.len().wrapping_sub(pos);
+            if let Some(t)=out.get_mut(pos){*t=b_cond(cond,delta as i64);}
+        }
+    }
+}
+
+impl CodeBuf {
+    #[partial]
+    pub fn vectorize_diff(&mut self) {
+        if self.variable_sp || self.relocatable || self.words.len()>8192
+            || self.patches.iter().any(|p|matches!(p.kind,BranchKind::Adr(_))){return;}
+        for i in 0..self.patches.len().saturating_sub(5) {
+            let Some(edges)=self.patches.get(i..i.wrapping_add(6)) else {return;};
+            let Some(plan)=parse(self,edges) else {continue;};
+            let mut now=Vec::new();
+            let mut out=Vec::new();
+            for (pc,&op) in self.words.iter().enumerate() {
+                if pc==plan.first {plan.emit(&mut out);}
+                now.push(out.len());
+                out.push(op);
+            }
+            now.push(out.len());
+            self.reindex(&now);
+            self.words=out;
+            return;
+        }
+    }
+}

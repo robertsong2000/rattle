@@ -8,6 +8,7 @@ mod wide;
 mod late;
 mod trace;
 mod schedule;
+mod resident;
 mod select;
 
 use super::{BranchKind, BranchPatch, CodeBuf};
@@ -172,6 +173,11 @@ impl CodeBuf {
         self.fold_windows();
         self.byte_branches();
         self.bias_tables();
+        self.reuse_index();
+        self.keep_spills();
+        self.keep_product();
+        self.fold_late_shift();
+        self.guarded_latch();
     }
 
     #[partial]

@@ -108,7 +108,12 @@ pub(super) fn allocate(
         }
         let mut reg = 0;
         let preferred = *hint.get(i)? & !blocked;
-        if preferred != 0 { blocked |= !preferred; }
+        // A coalescing hint must not force a spill around a call if
+        // there is a free callee-saved register (X19..X25).
+        let preserved = 0x03f8_0000u32;
+        if preferred != 0 && (!across || preferred & preserved != 0 || !blocked & preserved == 0) {
+            blocked |= !preferred;
+        }
         let choices = [X17,X8,X6,X7,X13,X14,X12,X16,X5,X4,X3,X2,X19,X20,X21,X22,X23,X24,X25,X15];
         for j in 0usize..20 {
             let r = *choices.get(if across { j.wrapping_add(12) % 20 } else { j })?;

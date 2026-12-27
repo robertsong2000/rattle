@@ -2785,7 +2785,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                             self.load_word(dst, X10);
                             self.load_word(src, X11);
                             self.load_word(cnt, X12);
-                            self.b.emit_memmove(X10, X11, X12);
+                            self.b.stream_move();
                         }
                     }
                     BulkOp::CopyNonoverlapping => {
@@ -2795,7 +2795,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                             self.load_word(dst, X10);
                             self.load_word(src, X11);
                             self.load_word(cnt, X12);
-                            self.b.emit_memcpy_up(X10, X11, X12);
+                            self.b.stream_copy();
                         }
                     }
                     BulkOp::FillBytes => {
@@ -2805,7 +2805,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                             self.load_word(dst, X10);
                             self.load_word(val, X11);
                             self.load_word(cnt, X12);
-                            self.b.emit_memset(X10, X11, X12);
+                            self.b.stream_fill();
                         }
                     }
                     BulkOp::CompareBytes => {
@@ -3247,6 +3247,8 @@ fn compile_body(
     ctx.b.pipeline_updates();
     ctx.b.vectorize_map();
     ctx.b.vectorize_rows();
+    ctx.b.vectorize_diff();
+    ctx.b.outline_checks();
     ctx.b.resolve_labels();
     Ok(ctx.b)
 }

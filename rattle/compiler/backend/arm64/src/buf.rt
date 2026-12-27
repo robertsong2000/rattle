@@ -8,6 +8,8 @@ use crate::arm64::*;
 mod copies;
 mod promote;
 mod rows;
+mod stream;
+mod diff;
 mod pipelines;
 mod maps;
 mod layout;
@@ -578,33 +580,6 @@ impl CodeBuf {
         self.emit(add_imm(dst, dst, 1));
         self.emit(sub_imm(count, count, 1));
         self.b(l_bytes);
-
-        self.bind(l_done);
-    }
-
-    /// Overlapping memmove: `dst`, `src`, `count` (all clobbered); scratch X9, X14.
-    pub fn emit_memmove(&mut self, dst: u32, src: u32, count: u32) {
-        let l_down = self.new_label();
-        let l_down_loop = self.new_label();
-        let l_done = self.new_label();
-
-        self.emit(sub_reg(X14, dst, src));
-        self.emit(cmp_reg(X14, count));
-        self.b_cond(Cond::Lo, l_down);
-        self.emit_memcpy_up(dst, src, count);
-        self.b(l_done);
-
-        self.bind(l_down);
-        self.emit(add_reg(dst, dst, count));
-        self.emit(add_reg(src, src, count));
-        self.bind(l_down_loop);
-        self.cbz(count, l_done);
-        self.emit(sub_imm(src, src, 1));
-        self.emit(sub_imm(dst, dst, 1));
-        self.emit(ldr_uoff(Width::B8, X9, src, 0));
-        self.emit(str_uoff(Width::B8, X9, dst, 0));
-        self.emit(sub_imm(count, count, 1));
-        self.b(l_down_loop);
 
         self.bind(l_done);
     }
