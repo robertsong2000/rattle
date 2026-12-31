@@ -10,6 +10,7 @@ mod promote;
 mod rows;
 mod stream;
 mod diff;
+mod tiles;
 mod pipelines;
 mod maps;
 mod layout;
@@ -74,6 +75,8 @@ pub enum FixupKind {
 
 #[derive(Clone, Copy)]
 pub struct Fixup {
+    // Conservative unless populated from a direct MIR call signature.
+    pub arg_mask: u32,
     pub word_idx: usize,
     pub target: ItemKey,
     pub kind: FixupKind,
@@ -102,6 +105,9 @@ struct BranchPatch {
 /// Resizable 32-bit ARM64 instruction stream with labels and link-time relocations.
 #[derive(Drop)]
 pub struct CodeBuf {
+    pub mir_rewritten: bool,
+    pub fp_live: bool,
+    pub versions: usize,
     pub words: Vec<u32>,
     pub fixups: Vec<Fixup>,
     labels: Vec<Option<usize>>,
@@ -130,6 +136,7 @@ pub struct CodeBuf {
 impl CodeBuf {
     pub fn new() -> Self {
         CodeBuf {
+            mir_rewritten:false,fp_live:false,versions:0,
             words: Vec::new(),
             fixups: Vec::new(),
             labels: Vec::new(),
@@ -285,7 +292,7 @@ impl CodeBuf {
         let word_idx = self.words.len();
         self.emit(movz(rd, 0, 0));
         self.emit(movk(rd, 0, 1));
-        self.fixups.push(Fixup {
+        self.fixups.push(Fixup { arg_mask: 0x1_413f,
             word_idx,
             target,
             kind: FixupKind::U32Offset { rd, addend },
@@ -299,7 +306,7 @@ impl CodeBuf {
             let word_idx = self.words.len();
             self.emit(adrp(rd));
             self.emit(add_imm(rd, rd, 0));
-            self.fixups.push(Fixup {
+            self.fixups.push(Fixup { arg_mask: 0x1_413f,
                 word_idx,
                 target,
                 kind: FixupKind::AdrpAdd { rd, addend },
@@ -313,7 +320,7 @@ impl CodeBuf {
     fn branch_to(&mut self, target: ItemKey, link: bool) {
         if self.short_branches {
             let word_idx = self.words.len();
-            self.fixups.push(Fixup { word_idx, target, kind: FixupKind::Branch { link } });
+            self.fixups.push(Fixup { arg_mask: 0x1_413f, word_idx, target, kind: FixupKind::Branch { link } });
             self.emit(0);
         } else {
             self.load_item_addr(X16, target, 0);
@@ -335,7 +342,7 @@ impl CodeBuf {
         if self.relocatable {
             let word_idx = self.words.len();
             self.emit(bl_rel(0));
-            self.fixups.push(Fixup {
+            self.fixups.push(Fixup { arg_mask: 0x1_413f,
                 word_idx,
                 target: ItemKey {
                     kind: KIND_IMPORT_SYM,
@@ -552,8 +559,12 @@ impl CodeBuf {
         } else {
             self.sub_const(X11, src_reg, (0i64.wrapping_sub(src_off)) as u64);
         }
-        self.load_imm(X12, size);
-        self.emit_memcpy_up(X10, X11, X12);
+        if size>=128 && size&7==0 {
+            self.constant_copy(size);
+        } else {
+            self.load_imm(X12, size);
+            self.emit_memcpy_up(X10, X11, X12);
+        }
     }
 
     /// Forward copy loop: `dst` (clobbered), `src` (clobbered), `count` (clobbered); scratch X9.

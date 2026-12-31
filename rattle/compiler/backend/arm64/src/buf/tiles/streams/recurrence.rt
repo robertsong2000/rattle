@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: Apache-2.0
+//! FP64 recurrences with one integer induction and one floating accumulator.
+//! Map scalar temporaries to D registers, hoist literal and invariant reads,
+//! preserve the operand order, rounding points, and a final original iteration.
+use super::{Scan,Prefix,ensure};
+use crate::arm64::*;
+
+fn next_d(r:&mut u32)->Option<u32>{
+    if *r==8{*r=18;}
+    ensure(*r<31)?;
+    let v=*r;*r=r.wrapping_add(1);Some(v)
+}
+
+impl<'a> Scan<'a>{
+    #[partial]
+    pub(super) fn recurrence(&mut self,end:usize,p:&mut Prefix)->Option<()>{
+        let limit=self.read()?;
+        ensure(limit&0xff80_001f==movz(X1,0,0) && (limit>>21)&3<=1 && (limit>>5)&65535>1)?;
+        let i=self.reg((self.word()?>>5)&31)?;
+        self.take(cmp_reg(i,X1))?;self.cond(Cond::Hs)?;
+        let tmp=self.reg(self.word()?&31)?;
+        self.seq(&[mov_reg(tmp,i),add_imm(i,i,1),mov_reg(X0,tmp),ucvtf(true,true,0,X0)])?;
+        let acc=self.reg(self.code.get(end.wrapping_sub(1))?&31)?;
+        ensure(self.code.get(end.wrapping_sub(1))==Some(&mov_reg(acc,X0)))?;
+        let mut body=vec![ucvtf(true,true,0,i)];
+        let mut vals=[XZR;32];let mut fp=[32u32;32];fp[0]=0;
+        let mut alloc=1;
+        *vals.get_mut(acc as usize)?=31;
+        let mut reads=false;
+        let mut defined=0u32;
+        let mut required=0u32;
+        p.save(&[X0,X1]);
+        p.seq(&[0xd53b_4400,cmp_imm(X0,0)]);p.guard(Cond::Ne);
+        p.seq(&[limit,sub_imm(X1,X1,1),cmp_reg(i,X1)]);p.guard(Cond::Hs);
+        while self.pc<end.wrapping_sub(1) {
+            let w=self.read()?;
+            let d=w&31;let a=(w>>5)&31;let b=(w>>16)&31;
+            if w==fmov_from_gpr(true,d,a) {
+                let v=*vals.get(a as usize)?;
+                if a==acc{reads=true;}else{ensure(v!=XZR)?;}
+                *fp.get_mut(d as usize)?=v;
+            }else if w==fmov_to_gpr(true,d,a){
+                ensure(d<FP && d!=i && d!=acc)?;
+                let v=*fp.get(a as usize)?;ensure(v<31)?;
+                *vals.get_mut(d as usize)?=v;defined|=1<<d;
+            }else if w==mov_reg(d,b){
+                ensure(d<FP && d!=i && d!=acc && b<FP && b!=i)?;
+                // A scratch copy of the accumulator is not an arithmetic use.
+                let v=*vals.get(b as usize)?;
+                ensure(v!=XZR || b==acc)?;
+                *vals.get_mut(d as usize)?=v;defined|=1<<d;
+            }else if w&0xff80_001f==movz(X0,0,0){
+                let n=(w>>5)&65535;
+                let next=self.word()?;
+                let r=(next>>16)&31;
+                let v=next_d(&mut alloc)?;
+                if next==mov_reg(X1,r) || next==cmp_reg(X0,r) {
+                    ensure(r>=2 && r<FP && r!=tmp && r!=i && r!=acc && n<4096 && w==movz(X0,n,0))?;
+                    if next==mov_reg(X1,r){self.read()?;vals[1]=XZR;defined|=2;}
+                    self.take(cmp_reg(X0,r))?;self.cond(Cond::Hs)?;
+                    self.take(movz(X11,n,0))?;
+                    let base=(self.word()?>>5)&31;
+                    ensure(base>=2 && base<FP && base!=tmp && base!=i && base!=acc && base!=X11)?;
+                    self.take(0xf860_7800|(X11<<16)|(base<<5)|X9)?;
+                    required|=(1<<r)|(1<<base);
+                    defined|=(1<<X11)|(1<<X9)|1;
+                    vals[0]=XZR;vals[11]=XZR;vals[9]=v;
+                    p.put(cmp_imm(r,n));p.guard(Cond::Ls);
+                    p.put(0xfd40_0000|(n<<10)|(base<<5)|v);
+                }else{
+                    p.seq(&[w,fmov_from_gpr(true,v,X0)]);
+                    vals[0]=v;defined|=1;
+                }
+            }else{
+                ensure(w==fmul(true,d,a,b) || w==fdiv(true,d,a,b) || w==fadd(true,d,a,b) || w==fsub(true,d,a,b))?;
+                let x=*fp.get(a as usize)?;let y=*fp.get(b as usize)?;
+                // V31 denotes the carried value only where explicitly loaded.
+                ensure(x<=31 && y<=31)?;
+                let v=next_d(&mut alloc)?;
+                body.push((w&0xffe0_fc00)|(x<<5)|(y<<16)|v);
+                *fp.get_mut(d as usize)?=v;
+            }
+        }
+        ensure(required&defined==0 && reads && self.pc==end.wrapping_sub(1) && vals[0]!=XZR)?;
+        p.put(fmov_from_gpr(true,31,acc));
+        let top=p.words.len();
+        p.seq(&body);
+        p.seq(&[0x1e60_4000|(vals[0]<<5)|31,add_imm(i,i,1),cmp_reg(i,X1)]);
+        p.repeat(top,Cond::Lo);
+        p.put(fmov_to_gpr(true,acc,31));p.finish();Some(())
+    }
+}

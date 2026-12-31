@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Three interleaved byte channels, arbitrary u8 weights, rounded Q8 result.
+use super::{ensure,Scan,Tile};
+use crate::arm64::*;
+impl<'a> Scan<'a> {
+    fn weighted(&mut self,p:u32,i:u32,d:u32)->Option<u32> {
+        self.take(0x3860_6809|(i<<16)|(p<<5))?;
+        let w=self.imm(X0)?;ensure(w<=255)?;
+        self.seq(&[mul(X9,X0,X9),ubfm64(X10,X9,0,31),cmp_reg(X9,X10),
+            cset(X2,Cond::Ne),ubfm64(X0,X9,0,31)])?;
+        let tmp=self.spill(X0,Width::B32)?;
+        self.spill(X2,Width::B8)?;
+        self.take(mov_reg(X0,X2))?;self.nz()?;
+        self.take(ldr_uoff(Width::B32,d,SP,tmp))?;
+        Some(w)
+    }
+
+    #[partial]
+    pub(super) fn channels(&mut self,first:usize)->Option<Tile> {
+        let index=self.dest()?;
+        self.take(movz(index,0,0))?;
+        let n=(self.word()?>>16)&31;
+        let capacity=self.stable(n)?;
+        self.seq(&[mov_reg(X1,n),cmp_reg(index,n)])?;
+        self.cond(Cond::Hs)?;
+        let i=self.dest()?;
+        self.seq(&[mov_reg(i,index),add_imm(index,index,1),movz(X0,3,0),
+            mul(X9,X0,i),umulh(X10,X0,i),cmp_imm(X10,0)])?;
+        let j=self.dest()?;self.take(mov_reg(j,X9))?;self.cond(Cond::Ne)?;
+        let bound=self.bounds(j)?;
+        let p=(self.word()?>>5)&31;
+        let src=self.stable(p)?;
+        let sum=self.reg(self.code.get(self.pc.wrapping_add(11))?&31)?;
+        let w0=self.weighted(p,j,sum)?;
+        let mut t=0;
+        let mut weights=vec![w0];
+        for off in 1..3 {
+            self.take(mov_reg(X0,j))?;
+            if off==1 {self.take(0xb27f_7be1)?;} else {
+                self.seq(&[movz(X1,65533,0),movk(X1,65535,1)])?;
+            }
+            self.seq(&[movk(X1,65535,2),movk(X1,65535,3),cmp_reg(X0,X1)])?;
+            self.cond(Cond::Hi)?;
+            if off==1 {t=self.dest()?;}
+            self.take(add_imm(t,j,off))?;
+            ensure(self.bounds(t)?==bound)?;
+            weights.push(self.weighted(p,t,X9)?);
+            self.seq(&[mov_reg(t,X9),mvn_reg(X0,X9),ubfm64(X17,X0,0,31),
+                ubfm64(X0,sum,0,31),cmp_reg(X0,X17)])?;
+            self.cond(Cond::Hi)?;
+            self.take(add_reg(if off==1 {sum}else{X0},sum,t)&0x7fff_ffff)?;
+        }
+        let &[a,b,c]=weights.as_slice() else {return None;};
+        // No intermediate narrow multiply/add can overflow. RSHRN adds
+        // the rounding bias before shifting eight places to the right.
+        ensure(a.wrapping_add(b).wrapping_add(c)<=256)?;
+        self.seq(&[mov_reg(t,X0),movz(X1,65407,0),movk(X1,65535,1),
+            ubfm64(X0,X0,0,31),ubfm64(X1,X1,0,31),cmp_reg(X0,X1)])?;
+        self.cond(Cond::Hi)?;
+        self.seq(&[add_imm(X0,t,128)&0x7fff_ffff,lsr_imm(X0,X0,8),ubfm64(t,X0,0,7)])?;
+        ensure(self.bounds(i)?==capacity)?;
+        let q=(self.word()?>>5)&31;
+        let dst=self.stable(q)?;
+        self.take(0x3820_6800|(i<<16)|(q<<5)|t)?;
+        self.take(b_rel((first as i64).wrapping_sub(self.pc as i64)))?;
+        Some(Tile{index,width:0,depth:0,rows:0,stride:0,pitch:0,offset:0,out_stride:0,
+            float:false,stencil:false,src,dst,bound,capacity,row:0,channels:true,weights:[a,b,c]})
+    }
+}

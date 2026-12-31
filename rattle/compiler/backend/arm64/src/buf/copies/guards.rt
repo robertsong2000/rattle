@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Simplify checked arithmetic after loop preheaders have been inserted.
+use super::{BranchKind,CodeBuf};
+use crate::arm64::*;
+
+impl CodeBuf {
+    #[partial]
+    pub fn product_guards(&mut self) {
+        let n=self.words.len();
+        if n>7600 || self.relocatable || self.variable_sp
+            || !self.words.iter().any(|&w|w&0xffe0_fc00==umulh(0,0,0))
+            || self.patches.iter().any(|p|matches!(p.kind,BranchKind::Adr(_)))
+            || self.words.iter().any(|&w|w&0x7c00_0000==0x1400_0000
+                || w&0xff00_0000==0x5400_0000 || w&0x7c00_0000==0x3400_0000
+                || w&0x1f00_0000==0x1000_0000 || w&0x3b00_0000==0x1800_0000) {return;}
+        let live=self.trace_live();
+        let mut cut=vec![false;n];
+        for p in &self.patches {
+            if let Some(t)=cut.get_mut(p.word_idx) {*t=true;}
+            if let Some(Some(pc))=self.labels.get(p.label) {
+                if let Some(t)=cut.get_mut(*pc) {*t=true;}
+            }
+        }
+        for f in &self.fixups {
+            for k in 0..2 {
+                if let Some(t)=cut.get_mut(f.word_idx.wrapping_add(k)) {*t=true;}
+            }
+        }
+        let mut drop=vec![false;n];
+        for p in &mut self.patches {
+            let at=p.word_idx;
+            if at<4 || !matches!(p.kind,BranchKind::Test(true)|BranchKind::Cbnz(X0))
+                || self.labels.iter().any(|l|*l==Some(at)) {continue;}
+            let start=at.wrapping_sub(4);
+            if (start..at).any(|j|cut.get(j).copied().unwrap_or(true)) {continue;}
+            let Some(&[cmp,set,put,test])=self.words.get(start..at) else {continue;};
+            let dst=put&31;
+            if cmp!=cmp_imm(X10,0) || set!=cset(X2,Cond::Ne) || put!=mov_reg(dst,X9)
+                || dst>=FP || matches!(dst,X0|X2) || test!=mov_reg(X0,X2) {continue;}
+            let Some(Some(target))=self.labels.get(p.label) else {continue;};
+            let used=live.get(*target).copied().unwrap_or(u32::MAX)
+                |live.get(at.wrapping_add(1)).copied().unwrap_or(u32::MAX);
+            // MOV does not touch NZCV. The carry and overflow bits retain
+            // their exact values, even when the branch is taken.
+            if used&5!=0 {continue;}
+            p.kind=BranchKind::Cond(Cond::Ne);
+            for off in [1usize,3] {
+                if let Some(t)=drop.get_mut(start.wrapping_add(off)) {*t=true;}
+            }
+            // An invariant product already lives in two allocated registers.
+            // Forward it only when the scratch values die on both paths.
+            if start<2 || used&0x600!=0 || matches!(dst,X9|X10) {continue;}
+            let first=start.wrapping_sub(2);
+            if (first..start).any(|j|cut.get(j).copied().unwrap_or(true)) {continue;}
+            let Some(&[a,b])=self.words.get(first..start) else {continue;};
+            let lo=(a>>16)&31;
+            let hi=(b>>16)&31;
+            if a!=mov_reg(X9,lo) || b!=mov_reg(X10,hi) || hi>=FP || hi==X9 || lo==X10 {continue;}
+            if let Some(t)=self.words.get_mut(start) {*t=cmp_imm(hi,0);}
+            if let Some(t)=self.words.get_mut(start.wrapping_add(2)) {*t=mov_reg(dst,lo);}
+            for j in first..start {if let Some(t)=drop.get_mut(j) {*t=true;}}
+        }
+        if drop.iter().any(|&v|v) {self.compact(&drop);}
+    }
+}

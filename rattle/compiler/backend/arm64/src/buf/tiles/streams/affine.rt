@@ -1,0 +1,355 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Version straight-line checked reductions. Evaluate only the integer
+//! address trace at the largest ordinal. A decreasing or unknown upper
+//! bound, a second entry, or an unmodelled instruction rejects the plan.
+//! No array contents are fetched until both ranges have passed the guards.
+use super::{CodeBuf,Prefix,ensure};
+use crate::arm64::*;
+
+fn bit(r:u32)->u32 {1u32<<(r&31)}
+fn lane(w:u32)->u32 { ((w>>10)&4095)<<(w>>30) }
+fn frame(w:u32,load:bool,width:u32)->bool {
+    (w&0xffc0_03e0)==((width<<30)|if load {0x3940_03e0}else{0x3900_03e0}) && lane(w)&7==0
+}
+const RESERVED:u32=(1<<12)|(1<<14)|(1<<15)|(1<<16);
+#[derive(Drop)]
+struct Probe {
+    p:Prefix,
+    // 0 invariant, 1 ordinal + invariant, 2 complement of 1,
+    // 3/4 deferred sample, 6 stride eight, 7 high half of an unsigned product. No deferred value can feed a guard.
+    tag:[u32;32], live:u32, defs:u32, writes:u32, slots:Vec<(u32,u32,u32)>,
+    reads:Vec<u32>, byte:bool, wide:bool, stride:u32,  arrays:u32, checked:u32, flags:u32, source:u32,
+}
+impl Probe {
+    fn get(&mut self,r:u32)->Option<u32>{
+        ensure(r<FP && bit(r)&RESERVED==0)?;
+        self.live|=bit(r)&!self.defs;
+        let t=*self.tag.get(r as usize)?;ensure(t!=9)?;Some(t)
+    }
+    fn set(&mut self,r:u32,t:u32)->Option<()>{
+        ensure(r<TLS_REG && r!=18 && bit(r)&RESERVED==0)?;
+        if self.source==r {self.flags&=!bit(2);}
+        self.defs|=bit(r);self.writes|=bit(r);self.checked&=!bit(r);
+        *self.tag.get_mut(r as usize)?=t;Some(())
+    }
+    #[partial]
+    fn op(&mut self,w:u32)->Option<()> {
+        let d=w&31;let a=(w>>5)&31;let b=(w>>16)&31;
+        if w&0xff00_0010==0x5400_0000 {
+            let c=match w&15 {1=>Cond::Ne,2=>Cond::Hs,8=>Cond::Hi,_=>return None};
+            ensure(self.flags&bit(w&15)!=0)?;
+            if c==Cond::Hs {self.checked|=bit(self.source);}
+            self.p.guard(c);self.flags=0;return Some(());
+        }
+        if w==cmp_reg(a,b) || w==cmp_imm(a,(w>>10)&4095) {
+            let x=self.get(a)?;
+            let y=if w==cmp_reg(a,b){self.get(b)?}else{0};
+            if x==7 {
+                ensure(w==cmp_imm(a,0))?;self.flags=bit(1);self.p.put(w);return Some(());
+            }
+            ensure((x<=1 || x==6) && (y==0 || y==2))?;
+            self.flags=bit(8);
+            if y==0 {self.flags|=bit(2);}
+            if x==0 && y==0 {self.flags|=bit(1);}
+            self.source=a;
+        } else if frame(w,true,3) || frame(w,true,2) {
+            let offset=lane(w);
+            if let Some(&(_,st,t))=self.slots.iter().find(|s|s.0==offset) {
+                ensure(st>>30==w>>30)?;
+                ensure(t<=4)?;
+                let j=self.slots.iter().position(|s|s.0==offset)? as u32;
+                self.set(d,t)?;
+                if t==0 || t==1 {self.p.put(fmov_to_gpr(true,d,4+j));}
+                return Some(());
+            }
+            self.reads.push(offset);
+            self.set(d,0)?;
+        } else if frame(w,false,3) || frame(w,false,2) {
+            let t=self.get(d)?;
+            ensure((t==0 && w>>30==3 || t==3 && w>>30==if self.wide {3}else{2}) && self.slots.len()<4
+                && !self.reads.contains(&lane(w)) && !self.slots.iter().any(|s|s.0==lane(w)))?;
+            if t==0 {self.p.put(fmov_from_gpr(true,4+self.slots.len() as u32,d));}
+            self.slots.push((lane(w),w,t));return Some(());
+        } else if w==0xb860_7800|(b<<16)|(a<<5)|d || w==0x3860_6800|(b<<16)|(a<<5)|d || w==0xf860_7800|(b<<16)|(a<<5)|d {
+            ensure(self.wide==(w>>30==3))?;
+            self.byte=w>>30==0;
+            ensure(!self.byte || self.arrays==1)?;
+            let shift=if self.byte {0}else if self.wide {3}else{2};
+            let order=self.get(b)?;
+            if order==6 {ensure(self.wide && self.arrays==0)?;self.stride=3;}
+            ensure(self.arrays<2 && self.get(a)?==0 && (order==1 || order==6) && self.checked&bit(b)!=0)?;
+            // Inputs cannot overlap any frame home. Reject tagged pointers
+            // and any address whose scaled exclusive end can wrap around.
+            let ptr=if self.arrays==0 {X14}else{X15};
+            self.p.seq(&[lsr_imm(X16,b,60),cmp_imm(X16,0)]);self.p.guard(Cond::Ne);
+            self.p.seq(&[if self.byte {mov_reg(ptr,b)}else{lsl_imm(ptr,b,shift)},add_imm(ptr,ptr,1<<shift)]);
+            self.p.separate(a,ptr,X16);
+            self.p.seq(&[sub_imm(ptr,ptr,1<<shift),sub_reg(ptr,ptr,X12)|((shift+if order==6 {3}else{0})<<10)]);
+
+            self.flags=0;self.arrays+=1;
+            self.set(d,if self.byte {5}else{2+self.arrays})?;return Some(());
+        } else if w==mov_reg(d,b) {
+            let t=self.get(b)?;self.set(d,t)?;
+            if t==3 || t==4 || t==5 {return Some(());}
+        } else if !self.wide && w==ubfm64(d,a,0,31) && self.get(a)?==3 {
+            self.set(d,3)?;return Some(());
+        } else if w==mvn_reg(d,b){
+            let t=self.get(b)?;ensure(t<=1)?;self.set(d,t*2)?;
+        } else if w==lsl_imm(d,a,3) && self.get(a)?==1 && self.wide {
+            self.p.seq(&[lsr_imm(X16,a,57),cmp_imm(X16,0)]);self.p.guard(Cond::Ne);
+            self.flags=0;self.set(d,6)?;
+        } else if w==umulh(d,a,b) && self.get(a)?==1 && self.get(b)?==0 && self.wide {
+            self.set(d,7)?;
+        } else if w==mul(d,a,b) || w==umulh(d,a,b) {
+            ensure(self.get(a)?==0 && self.get(b)?==0)?;self.set(d,0)?;
+        } else if w==add_reg(d,a,b) {
+            let x=self.get(a)?;let y=self.get(b)?;
+            ensure((x==0 || y==0) && (x+y<=1 || x+y==6))?;
+            let t=x+y;self.set(d,t)?;
+            if t!=0 {
+                self.p.put(adds_reg(d,a,b));self.p.guard(Cond::Hs);self.flags=0;return Some(());
+            }
+        } else if w==add_imm(d,a,(w>>10)&4095) || w&0xffc0_0000==0xd340_0000 {
+            ensure(self.get(a)?==0)?;self.set(d,0)?;
+        } else if w&0xffe0_0000==0xd280_0000 {self.set(d,0)?;}
+        else {return None;}
+        // CMP flags used for a bounds check must refer to the very
+        // register version still in use at the consuming branch.
+        if self.flags!=0 && d==self.source {self.flags=0;}
+        self.p.put(w);Some(())
+    }
+}
+
+impl CodeBuf {
+    #[partial]
+    pub(super) fn affine_reduce(&self,top:usize,end:usize,live:u32)->Option<Prefix>{
+        ensure(end>top+20 && end<=top+180 && !self.variable_sp && !self.relocatable)?;
+        let s=self.words.get(top..end)?;
+        let last=*s.last()?;
+        let reg=last&31;
+        let wide=*s.get(s.len()-2)?&0xff00_001f==b_cond(Cond::Ne,0);
+        let reg_sum=wide || last==mov_reg(reg,X0);
+        let pos=s.len().checked_sub(if wide {18}else if reg_sum {9}else{11})?;
+        let (left,right,k,extra,acc,out)=if wide {
+            // Signed dot product. Recheck both overflow edges before
+            // committing anything. Preserve the original panic on fallback.
+            let t=s.get(pos..)?;
+            let dest=*t.get(5)?&31;
+            let flag=*t.get(12)?&31;
+            ensure(last==mov_reg(reg,dest) && reg>2 && reg<TLS_REG && dest>2 && dest<TLS_REG &&
+                flag>2 && flag<TLS_REG && dest!=reg && dest!=flag && flag!=X8 &&
+                dest!=X8 && ![X8,X9,X10,X11].contains(&reg) &&
+                t.get(..7)?==[mul(X9,X0,X9),smulh(X10,X0,X1),asr_imm(X11,X9,63),
+                    cmp_reg(X10,X11),cset(X2,Cond::Ne),mov_reg(dest,X9),mov_reg(X0,X2)]
+                && *t.get(7)?&0xff00_001f==cbnz(X0,0)
+                && t.get(8..16)?==[mov_reg(X8,dest),add_reg(X0,reg,dest),mov_reg(dest,X0),
+                    cmp_reg(X0,reg),cset(flag,Cond::Lt),cmp_imm(X8,0),cset(X0,Cond::Lt),cmp_reg(flag,X0)])?;
+            (X0,X9,dest,flag,0,0)
+        }else if reg_sum{
+            ensure(reg>2 && reg<TLS_REG && s.get(pos..pos+8)?==[fmov_from_gpr(false,0,X0),fmov_from_gpr(false,1,X9),
+                fmul(false,1,0,1),fmov_to_gpr(false,X0,1),ubfm64(reg,reg,0,31),
+                fmov_from_gpr(false,0,reg),fadd(false,0,0,1),fmov_to_gpr(false,X0,0)])?;
+            (X0,X9,X0,X0,0,0)
+        }else{
+        
+        let &[left,right,mulop,prod,keep,acc,lhs,rhs,sum,res,out]=s.get(pos..)? else{return None;};
+        let k=keep&31;
+        let alternate=mulop==fmul(false,1,0,1);
+        ensure(left==fmov_from_gpr(false,0,(left>>5)&31) && right==fmov_from_gpr(false,1,(right>>5)&31)
+            && (alternate || mulop==fmul(false,0,0,1)) && prod==fmov_to_gpr(false,X0,if alternate {1}else{0}) && keep==mov_reg(k,X0)
+            && k>0 && k<TLS_REG && k!=18 && frame(acc,true,2) && acc&31==X0
+            && (if alternate {lhs==mov_reg(lhs&31,X0) && lhs&31>0 && lhs&31<TLS_REG && rhs==fmov_from_gpr(false,0,X0)} else {lhs==fmov_from_gpr(false,0,X0) && rhs==fmov_from_gpr(false,1,k)})
+            && sum==fadd(false,0,0,1) && res==fmov_to_gpr(false,X0,0) && out==acc^0x0040_0000)?;
+            ((left>>5)&31,(right>>5)&31,k,if alternate {lhs&31}else{0},acc,out)
+        };
+        let mut z=Probe{p:Prefix::new(),tag:[0;32],live:0,defs:0,writes:RESERVED,
+             slots:Vec::new(),reads:if reg_sum {Vec::new()}else{vec![lane(acc)]},wide,stride:0,byte:false,arrays:0,checked:0,flags:0,source:0};
+        let first=*s.first()?;
+        let stacked=frame(first,true,3);
+        let i=if stacked{1usize}else{0};
+        let cmp=*s.get(i)?;
+        let index=(cmp>>5)&31;
+        let limit=(cmp>>16)&31;
+        ensure(*s.get(i+1)?&0xff00_001f==b_cond(Cond::Hs,0) && index<TLS_REG && index!=18 && bit(index)&RESERVED==0)?;
+        if stacked {
+            ensure(index==X0 && first&31==index && (reg_sum || lane(first)!=lane(acc)))?;
+            z.p.put(first);z.set(index,9)?;
+        }
+        z.p.put(cmp_imm(index,0));z.p.guard(Cond::Ne);
+        if cmp==cmp_reg(index,limit) {
+            ensure(z.get(limit)?==0 && limit!=index)?;
+            z.p.put(mov_reg(X12,limit));
+        }else{
+            let n=(cmp>>10)&4095;ensure(cmp==cmp_imm(index,n))?;z.p.put(movz(X12,n,0));
+        }
+        z.p.put(cmp_imm(X12,3));z.p.guard(Cond::Lo);
+        z.p.put(sub_imm(X12,X12,1));
+        let copy=if stacked {*s.get(4)?}else{*s.get(2)?};
+        let iv=copy&31;
+        if stacked {
+            ensure(*s.get(3)?==(first&!31)|X9 && copy==mov_reg(iv,X9)
+                && *s.get(5)?==add_imm(X0,X9,1) && *s.get(6)?==(first&!31&!0x0040_0000)|X0)?;
+            z.set(X9,1)?;z.set(X0,9)?;z.p.put(mov_reg(X9,X12));
+            z.slots.push((lane(first),first,9));
+        }else{
+            ensure(copy==mov_reg(iv,index) && iv!=index && *s.get(3)?==add_imm(index,index,1))?;
+            z.set(index,9)?;
+        }
+        ensure(!stacked || iv!=X0)?;
+        z.set(iv,1)?;z.p.put(mov_reg(iv,X12));
+        let mut pc=if stacked{7usize}else{4usize};
+        while pc<pos {
+            let w=*s.get(pc)?;
+            if w==cset(X2,Cond::Ne) && pc+4<=pos {
+                let m=*s.get(pc+1)?;
+                ensure(m==mov_reg(m&31,X9) && m&31>2 && *s.get(pc+2)?==mov_reg(X0,X2)
+                    && *s.get(pc+3)?&0xff00_001f==cbnz(X0,0) && z.flags&bit(1)!=0)?;
+                z.p.guard(Cond::Ne);z.flags=0;
+                z.set(X2,9)?;z.op(m)?;z.set(X0,9)?;pc+=4;continue;
+            }
+            // A converted signed byte is a deferred FP operand, never
+            // an input to the address graph or to a conditional jump.
+            if w==sxt(Width::B8,X0,X9) && z.get(X9)?==5 {
+                ensure(s.get(pc+1..pc+3)?==[scvtf(true,false,0,X0),fmov_to_gpr(false,X0,0)] && pc+3<=pos)?;
+                z.set(X0,4)?;pc+=3;continue;
+            }
+            z.op(w)?;pc+=1;
+        }
+        ensure(z.get(left)?==3 && z.get(right)?==4 && z.arrays==2)?;
+        if wide {
+            ensure(z.get(X1)?==4 && !z.byte)?;
+            for r in [X1,X2,X8,X9,X10,X11] {z.set(r,0)?;}
+        }
+        z.set(X0,0)?;z.set(k,0)?;if !wide || extra!=reg {z.set(extra,0)?;}
+        if reg_sum {ensure(bit(reg)&(z.live|z.defs|RESERVED)==0)?;}
+        ensure(z.live&z.defs==0 && z.writes.count_ones()<=16)?;
+        if !stacked {ensure(index!=k && index!=extra && index!=X0 && !s.get(4..pos)?.iter().any(|&w|w&31==index))?;}
+        ensure(!self.fixups.iter().any(|f|f.word_idx.wrapping_add(1)>=top && f.word_idx<=end)
+            && !self.patches.iter().any(|q|matches!(self.labels.get(q.label),Some(Some(d)) if *d>top && *d<=end || (*d==top && q.word_idx>=top && q.word_idx<end))))?;
+        let mut p=Prefix::new();
+        // Only values observable at the scalar re-entry need restoring.
+        // Unknown effects and nonconverging liveness keep every register.
+        let preserve=z.writes&(live|bit(X16));
+        for r in 0..26 {if preserve&bit(r)!=0 {p.save(&[r]);}}
+        let base=p.words.len();
+        p.seq(&z.p.words);
+        for &(pc,c) in &z.p.exits {p.exits.push((base+pc,c));}
+        if wide {
+            // A stacked IV lets us commit the entire reduction. Invariant
+            // and affine temporaries still hold the final ordinal's values.
+            // Require distinct physical registers for the product, sign,
+            // accumulator and all operands used while committing.
+            let commit=stacked && k>11 && extra>2 && ![X8,X9,X10,X11].contains(&extra)
+                && z.tag.iter().enumerate().all(|(r,&t)| z.defs&bit(r as u32)==0 || t<=2 || t==6 || t==7);
+            if commit {p.put(add_imm(X12,X12,1));}
+            p.seq(&[mov_reg(X16,reg),mov_reg(X2,X12)]);
+            let loop_pc=p.words.len();
+            p.seq(&[if z.stride==3 {0xf844_05c0}else{0xf840_85c0},0xf840_85e1,mul(X9,X0,X1),smulh(X10,X0,X1),asr_imm(X11,X9,63),cmp_reg(X10,X11)]);
+            p.guard(Cond::Ne);p.put(adds_reg(X16,X16,X9));p.guard(Cond::Vs);
+            p.put(subs_imm(X2,X2,1));p.repeat(loop_pc,Cond::Ne);
+            if commit {
+                // Only after the last overflow guard may we change a frame
+                // home. Reconstruct the conditional flag from the product
+                // sign, which equals the comparison sign on successful sums.
+                for (j,&(_,store,tag)) in z.slots.iter().enumerate(){
+                    if tag==3 {p.put(store&!31u32);}
+                    else if tag==0 {p.seq(&[fmov_to_gpr(true,X8,4+j as u32),(store&!31u32)|X8]);}
+                    else {ensure(j==0 && tag==9)?;}
+                }
+                p.seq(&[mov_reg(X8,X9),lsr_imm(X0,X9,63),mov_reg(k,X16),mov_reg(reg,X16)]);
+                if extra!=reg {p.put(mov_reg(extra,X0));}
+                p.put((first&!31u32&!0x0040_0000)|X12);
+                for (j,&r) in p.saved.iter().enumerate(){
+                    if RESERVED&bit(r)!=0 {p.words.push(fmov_to_gpr(true,r,16+j as u32));}
+                }
+                p.put(b_rel(1+p.saved.len() as i64));
+                p.finish();return Some(p);
+            }
+            p.put(fmov_from_gpr(true,2,X16));
+        }else{
+        // Complete a floating reduction when the header has no other
+        // loop-carried register result. Recreate all frame writes using
+        // the last sample, including any deferred invariant spill.
+        let complete=z.defs&live&!bit(index)==0 && z.slots.iter().enumerate().all(|(j,&(_,_,t))|
+            t==3 || (t==9 && j==0 && stacked) || (t==0 && j>=2));
+        if complete {p.put(add_imm(X12,X12,1));}
+        if !reg_sum {p.put(acc);}
+        p.seq(&[fmov_from_gpr(false,2,reg),mov_reg(X16,X12)]);
+        // Form independent products in four lanes. Extract in the
+        // original order, preserving FP32 rounding and signed zero.
+        if !z.byte && !z.slots.iter().any(|s|s.2==0) {
+            // Issue independent loads and products in pairs. Prefetch
+            // only inside the two checked ranges, leaving the short tail
+            // to the original four-lane loop. Retain sequential FP adds.
+            p.put(cmp_imm(X16,40));
+            let skip=p.words.len();p.put(NOP);
+            let burst=p.words.len();
+            p.seq(&[0xf980_41c0,0xf980_41e0,0xacc1_19c0,0xacc1_1de1,
+                0x6e21_dc00,0x6e27_dcc6,0x5e0c_0403,0x5e14_0404,0x5e1c_0405,
+                fadd(false,2,2,0),fadd(false,2,2,3),fadd(false,2,2,4),fadd(false,2,2,5),
+                0x5e0c_04c3,0x5e14_04c4,0x5e1c_04c5,
+                fadd(false,2,2,6),fadd(false,2,2,3),fadd(false,2,2,4),fadd(false,2,2,5),
+                sub_imm(X16,X16,8),cmp_imm(X16,40)]);
+            p.repeat(burst,Cond::Hs);
+            let dest=p.words.len();
+            *p.words.get_mut(skip)?=b_cond(Cond::Lo,dest.wrapping_sub(skip) as i64);
+        }
+        p.put(cmp_imm(X16,4));
+        let small=p.words.len();p.put(NOP);
+        let vector=p.words.len();
+        p.put(0x3cc1_05c0);
+        if z.byte {
+            p.seq(&[0xbc40_45e1,0x0f08_a421,0x0f10_a421,0x4e21_d821]);
+        }else{p.put(0x3cc1_05e1);}
+        p.seq(&[0x6e21_dc00,0x5e0c_0403,0x5e14_0404,0x5e1c_0405,
+            fadd(false,2,2,0),fadd(false,2,2,3),fadd(false,2,2,4),fadd(false,2,2,5),
+            sub_imm(X16,X16,4),cmp_imm(X16,4)]);
+        p.repeat(vector,Cond::Hs);
+        let rest=p.words.len();
+        *p.words.get_mut(small)?=b_cond(Cond::Lo,rest.wrapping_sub(small) as i64);
+        let mut done=None;
+        if !complete {
+        // Three elements before the scalar replay are common when the
+        // original count was a multiple of four. The replay element is
+        // part of both checked ranges. Only the first three lanes contribute.
+        p.put(cmp_imm(X16,3));
+        let select=p.words.len();p.put(NOP);
+        p.put(0x3dc0_01c0);
+        if z.byte {p.seq(&[0xbd40_01e1,0x0f08_a421,0x0f10_a421,0x4e21_d821]);}
+        else {p.put(0x3dc0_01e1);}
+        p.seq(&[0x6e21_dc00,0x5e0c_0403,0x5e14_0404,
+            fadd(false,2,2,0),fadd(false,2,2,3),fadd(false,2,2,4)]);
+        done=Some(p.words.len());p.put(NOP);
+        let slow=p.words.len();
+        *p.words.get_mut(select)?=b_cond(Cond::Ne,slow.wrapping_sub(select) as i64);
+        }
+        let slow=p.words.len();p.put(NOP);
+        let body=p.words.len();
+        p.put(0xbc40_45c0);
+        if z.byte {p.seq(&[0x3880_15e0,scvtf(true,false,1,X0)]);}
+        else {p.put(0xbc40_45e1);}
+        p.seq(&[fmul(false,0,0,1),fadd(false,2,2,0),subs_imm(X16,X16,1)]);
+        p.repeat(body,Cond::Ne);
+        let stop=p.words.len();
+        *p.words.get_mut(slow)?=cbz(X16,stop.wrapping_sub(slow) as i64);
+        if let Some(d)=done {*p.words.get_mut(d)?=b_rel(stop.wrapping_sub(d) as i64);}
+        if complete {
+            for (j,&(_,store,t)) in z.slots.iter().enumerate(){
+                if t==3 {p.seq(&[ldur(Width::B32,X16,X14,-4),(store&!31u32)|X16]);}
+                else if t==0 {p.seq(&[fmov_to_gpr(true,X16,4+j as u32),(store&!31u32)|X16]);}
+            }
+        }
+        }
+        p.put(fmov_from_gpr(true,3,X12));
+        // On success replay one scalar iteration to reconstruct every
+        // temporary and live-out. On failure no frame byte has changed.
+        for (j,&r) in p.saved.iter().enumerate(){p.words.push(fmov_to_gpr(true,r,16+j as u32));}
+        if reg_sum {p.put(fmov_to_gpr(wide,reg,2));}
+        else {p.seq(&[fmov_to_gpr(false,X16,2),out|X16]);}
+        if stacked {p.seq(&[fmov_to_gpr(true,X16,3),(first&!31&!0x0040_0000)|X16]);}
+        else {p.put(fmov_to_gpr(true,index,3));}
+        p.put(fmov_to_gpr(true,X16,16+(preserve&0xffff).count_ones()));
+        p.put(b_rel(1+p.saved.len() as i64));
+        p.finish();Some(p)
+    }
+}

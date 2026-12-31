@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Accelerate the ordinary-byte edge of a two-sentinel scan. The original
+//! loop handles both sentinels, state changes, short tails and exceptions.
+use super::{Scan,Prefix,ensure};
+use crate::arm64::*;
+
+impl<'a> Scan<'a> {
+    fn frame_byte(&mut self,d:u32,write:bool)->Option<()> {
+        let w=self.read()?;
+        let depth=512u64.wrapping_sub(((w>>12)&511) as u64);
+        let size=if write {Width::B64}else{Width::B8};
+        let disp=0i64.wrapping_sub(depth as i64);
+        ensure(depth>=size.bytes() && depth<=256 && depth<=self.frame)?;
+        let off=self.frame.wrapping_sub(depth);
+        if write {
+            ensure(w==stur(size,d,FP,disp))?;
+            self.writes.push((off,off.wrapping_add(8)));
+        } else {
+            ensure(w==ldur(size,d,FP,disp))?;
+            self.loads.push(off);
+        }
+        Some(())
+    }
+
+    #[partial]
+    pub(super) fn search(&mut self,out:&mut Prefix)->Option<usize> {
+        let first=self.pc;
+        let bound=self.stack(X1)?;
+        let index=self.reg_at(0,5)?;
+        self.take(cmp_reg(index,X1))?;self.cond(Cond::Hs)?;
+        let prev=self.dest()?;
+        self.seq(&[mov_reg(prev,index),add_imm(index,index,1)])?;
+        let source=self.word()?&31;self.stable(source)?;
+        self.frame_byte(source,true)?;self.imm(X9)?;
+        ensure(self.read()?&0xffe0_001f==movk(X9,0,2))?;
+        self.frame_byte(X9,true)?;
+        let len=(self.word()?>>16)&31;let length=self.stable(len)?;
+        self.seq(&[mov_reg(X1,len),cmp_reg(prev,len)])?;self.cond(Cond::Hs)?;
+        let base=(self.word()?>>5)&31;self.stable(base)?;
+        self.take(0x3860_6809|(prev<<16)|(base<<5))?;
+        let a=self.limit(X9)?;
+        let next=self.cond(Cond::Ne)?;
+        ensure(next>=self.pc && next<self.code.len())?;
+        self.pc=next;
+        self.frame_byte(X0,false)?;
+        self.take(0xd240_0000)?;
+        self.take(cbz(X0,(first as i64).wrapping_sub(self.pc as i64)))?;
+        ensure(self.bounds(prev)?==length)?;
+        self.seq(&[mov_reg(X11,prev),add_reg(X10,base,prev),ldr_uoff(Width::B8,X9,X10,0)])?;
+        let b=self.limit(X9)?;
+        ensure(a<=255 && b<=255 && self.word()?==b_cond(Cond::Ne,(first as i64).wrapping_sub(self.pc as i64)))?;
+        // Insert immediately before the conditional back edge. At least
+        // one byte has run, so invariant metadata stores already hold the
+        // correct values. No other writes occur along the unmatched edge.
+        out.bypass(b_cond(Cond::Eq,0));
+        out.seq(&[bound|X1,cmp_reg(X1,len),csel(X1,X1,len,Cond::Lo),
+            cmp_reg(index,X1),b_cond(Cond::Hi,4),sub_reg(X1,X1,index),
+            cmp_imm(X1,16),b_cond(Cond::Hs,3),mov_reg(X1,len),b_rel(2)]);
+        // Patch the short exit once the mask loop is complete.
+        let short=out.words.len().wrapping_sub(1);
+        out.seq(&[movz(X9,a,0),0x4e01_0d21,movz(X9,b,0),0x4e01_0d22]);
+        let top=out.words.len();
+        // Each match yields four one bits. RBIT+CLZ yields 64 if no
+        // sentinel occurs, so the same code advances a full block.
+        out.seq(&[0x3ce0_6800|(index<<16)|(base<<5),
+            0x6e21_8c03,0x6e22_8c04,0x4ea4_1c63,0x0f0c_8463,
+            0x9e66_0069,0xdac0_0129,0xdac0_1129,lsr_imm(X9,X9,2),
+            add_reg(index,index,X9),cmp_imm(X9,16),b_cond(Cond::Ne,4),
+            sub_imm(X1,X1,16),cmp_imm(X1,16)]);
+        out.repeat(top,Cond::Hs);
+        out.seq(&[sub_imm(prev,index,1),mov_reg(X11,prev),add_reg(X10,base,prev),
+            ldr_uoff(Width::B8,X9,X10,0),mov_reg(X1,len)]);
+        let end=out.words.len();
+        *out.words.get_mut(short)?=b_rel(end.wrapping_sub(short) as i64);
+        out.put(cmp_imm(X9,b));
+        Some(next)
+    }
+}

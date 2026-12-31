@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Combine checked constant-width slicing with a byte comparison. Only
+//! the equality edge bypasses the original lexicographic comparison.
+use super::{Scan,Prefix,ensure};
+use crate::arm64::*;
+impl<'a> Scan<'a> {
+    #[partial]
+    pub(super) fn literal(&mut self,out:&mut Prefix,live:&[u32])->Option<(usize,usize)> {
+        let first=self.pc;
+        self.used|=1u32<<X14;
+        let pos=(self.word()?>>5)&31;self.stable(pos)?;
+        let n=(self.word()?>>10)&4095;
+        ensure(n>=2 && n<=16)?;
+        self.take(add_imm(X0,pos,n))?;
+        let end=self.dest()?;
+        self.take(mov_reg(end,X0))?;
+        let meta=self.pc;
+        let source=self.word()?&31;self.stable(source)?;
+        self.spill(source,Width::B64)?;self.imm(X9)?;
+        ensure(self.read()?&0xffe0_001f==movk(X9,0,2))?;
+        self.spill(X9,Width::B64)?;
+        self.seq(&[mov_reg(X1,end),cmp_reg(pos,end)])?;self.cond(Cond::Hi)?;
+        let len=(self.word()?>>16)&31;self.stable(len)?;
+        self.seq(&[mov_reg(X1,len),cmp_reg(end,len)])?;self.cond(Cond::Hi)?;
+        let base=(self.word()?>>5)&31;self.stable(base)?;
+        let bias=(self.word()?>>10)&4095;
+        self.seq(&[add_imm(X0,base,bias),mov_reg(X11,pos)])?;
+        let ptr=self.dest()?;
+        self.seq(&[add_reg(ptr,X0,pos),sub_reg(X0,end,pos),mov_reg(X17,X0),movz(X1,n,0),
+            cmp_imm(X0,n),b_cond(Cond::Eq,3),movz(X17,0,0)])?;
+        ensure(self.read()?&0xfc00_0000==b_rel(0))?;
+        self.take(mov_reg(X10,ptr))?;
+        let key=self.stack(X11)?;
+        self.take(mov_reg(X12,X17))?;
+        self.seq(&[cbz(X12,14),ldr_uoff(Width::B8,X9,X10,0),ldr_uoff(Width::B8,X14,X11,0),
+            cmp_reg(X9,X14),b_cond(Cond::Ne,5),add_imm(X10,X10,1),add_imm(X11,X11,1),
+            sub_imm(X12,X12,1),b_rel(-8)])?;
+        // The zero-length exit only. Any non-equal byte retries the old path.
+        self.pc=self.pc.checked_add(5)?;
+        self.seq(&[movz(X0,0,0),ubfm64(X0,X0,0,7),movz(X1,0,0),cmp_imm(X0,0),cset(X17,Cond::Eq)])?;
+        // Fold the preceding checked addition. Its cold edge is replayed
+        // with the original registers when the sum wraps.
+        let finish=self.pc;
+        self.pc=first.checked_sub(7)?;
+        let mut at=self.pc;
+        if self.word()?==mov_reg(X0,pos) {
+            self.seq(&[mov_reg(X0,pos),movz(X1,65535u32.wrapping_sub(n),0),movk(X1,65535,1)])?;
+        } else {
+            self.pc=first.checked_sub(6)?;
+            at=self.pc;
+            let mask=match n {1=>0xb27f_7be1,3=>0xb27e_77e1,7=>0xb27d_73e1,15=>0xb27c_6fe1,_=>return None};
+            self.seq(&[mov_reg(X0,pos),mask])?;
+        }
+        self.seq(&[movk(X1,65535,2),movk(X1,65535,3),cmp_reg(X0,X1)])?;
+        self.cond(Cond::Hi)?;ensure(self.pc==first)?;
+        // A successful comparison materializes true, then jumps over the
+        // failure block. Follow the proven store/reload/CBZ edge directly.
+        self.pc=finish;
+        self.take(mov_reg(X9,X17))?;
+        let flag=self.spill(X17,Width::B8)?;
+        let target=self.word()?;
+        ensure(target&0xfc00_0000==b_rel(0) && target&0x03ff_ffff<128)?;
+        self.pc=self.pc.checked_add((target&0x03ff_ffff) as usize)?;
+        self.take(ldr_uoff(Width::B8,X0,SP,flag))?;
+        ensure(self.read()?&0xff00_001f==cbz(X0,0))?;
+        let needed=live.get(self.pc).copied().unwrap_or(u32::MAX);
+        let w=if n>=8 {Width::B64}else if n>=4 {Width::B32}else{Width::B16};
+        let tail=n.wrapping_sub(w.bytes() as u32);
+        out.put(adds_imm(X0,pos,n));out.guard(Cond::Hs);
+        out.put(cmp_reg(X0,len));out.guard(Cond::Hi);
+        out.put(mov_reg(end,X0));
+        for k in meta..meta.wrapping_add(4) {out.put(*self.code.get(k)?);}
+        out.seq(&[key|X11,add_imm(X0,base,bias),add_reg(ptr,X0,pos),
+            ldr_uoff(w,X9,ptr,0),ldr_uoff(w,X14,X11,0)]);
+        if tail!=0 {
+            out.seq(&[ldur(w,X0,ptr,tail as i64),ldur(w,X1,X11,tail as i64),
+                cmp_reg(X9,X14),0xfa41_0000]); // CCMP X0,X1,#0,EQ
+        } else {out.put(cmp_reg(X9,X14));}
+        out.guard(Cond::Ne);
+        // CMP equal and CMP 0,0 have identical NZCV. Avoid rebuilding
+        // temporaries killed on all successors of the assertion.
+        if needed&(1u32<<X14)!=0 {
+            out.put(lsr_imm(X14,if tail==0 {X14}else{X1},(w.bytes() as u32).wrapping_sub(1).wrapping_mul(8)));
+        }
+        if needed&(1u32<<X10)!=0 {out.put(add_imm(X10,ptr,n));}
+        if needed&(1u32<<X11)!=0 {out.put(add_imm(X11,X11,n));}
+        if needed&(1u32<<X12)!=0 {out.put(movz(X12,0,0));}
+        if needed&(1u32<<X1)!=0 {out.put(movz(X1,0,0));}
+        out.seq(&[movz(X17,1,0),str_uoff(Width::B8,X17,SP,flag)]);
+        if needed&(1u32<<X9)!=0 {out.put(mov_reg(X9,X17));}
+        if needed&1!=0 {out.put(mov_reg(X0,X17));}
+        let pc=out.words.len();
+        let aligned=pc.wrapping_add(16)&!15usize;
+        out.put(b_rel(aligned.wrapping_sub(pc).wrapping_add(self.pc.wrapping_sub(at)) as i64));
+        Some((at,finish.wrapping_add(3)))
+    }
+}

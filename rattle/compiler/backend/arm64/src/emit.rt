@@ -3,6 +3,8 @@
 
 //! Monomorphizing ARM64 MIR function code generator.
 
+mod mir_opt;
+mod fp_trace;
 use crate::arm64::*;
 use crate::buf::*;
 use crate::data::{CalleeKey, Interner, TABLE_HEAD};
@@ -355,6 +357,8 @@ fn is_never_finished(types: &mut Types<'_>, func: &Function<'_>, callee: &Callee
 /// Compiler state for one monomorphized function body.
 #[derive(Drop)]
 struct FnCtx<'a, 'b> {
+    mir_uses:Vec<u32>,
+    limits:Vec<Option<u64>>,
     types: &'a mut Types<'b>,
     env: Environment,
     interner: &'a mut Interner,
@@ -950,6 +954,11 @@ impl<'a, 'b> FnCtx<'a, 'b> {
     #[partial]
     fn emit_assign(&mut self, to: Local, rvalue: &Rvalue<'_>) -> Result<(), String> {
         let h = self.home(to);
+        if !self.mir_uses.is_empty(){
+            if let Rvalue::Binary(op,t,x,Operand::Constant(_,d))=rvalue {
+                if self.constant_divisor(to,*op,*t,*x,*d){self.b.mir_rewritten=true;return Ok(());}
+            }
+        }
         match rvalue {
             Rvalue::Operand(op) => {
                 self.write_operand_to(*op, FP, neg_off(h.depth))?;
@@ -1576,19 +1585,38 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         }
                     }
                 } else {
-                    self.load_word(a, X0);
-                    self.load_word(b_op, X1);
-                    if let Some(&c_op) = ops.get(2) {
-                        self.load_word(c_op, X3);
+                    // OverflowingMul consumes only two inputs. Fold the result
+                    // and the overflow bit together, including signed MIN * -1.
+                    if matches!(wop,mir::WideOp::OverflowingMul) {
+                        if let (Operand::Constant(_,x),Operand::Constant(_,y),64) = (a,b_op,int_bits(ity)) {
+                            let lo=x.wrapping_mul(y);
+                            let overflow=if ity.is_signed() {
+                                (x as i64 as i128).wrapping_mul(y as i64 as i128)!=lo as i64 as i128
+                            } else {
+                                (x as u128).wrapping_mul(y as u128)>u64::MAX as u128
+                            };
+                            self.b.load_imm(X0,lo);
+                            self.b.load_imm(X2,overflow as u64);
+                        } else {
+                            self.load_word(a,X0);
+                            self.load_word(b_op,X1);
+                            emit_wide_scalar(&mut self.b,*wop,ity);
+                        }
                     } else {
-                        self.b.emit(movz(X3, 0, 0));
+                        self.load_word(a, X0);
+                        self.load_word(b_op, X1);
+                        if let Some(&c_op) = ops.get(2) {
+                            self.load_word(c_op, X3);
+                        } else {
+                            self.b.emit(movz(X3, 0, 0));
+                        }
+                        if let Some(&d_op) = ops.get(3) {
+                            self.load_word(d_op, X4);
+                        } else {
+                            self.b.emit(movz(X4, 0, 0));
+                        }
+                        emit_wide_scalar(&mut self.b, *wop, ity);
                     }
-                    if let Some(&d_op) = ops.get(3) {
-                        self.load_word(d_op, X4);
-                    } else {
-                        self.b.emit(movz(X4, 0, 0));
-                    }
-                    emit_wide_scalar(&mut self.b, *wop, ity);
                     let w0 = int_width(ity);
                     let w1 = if matches!(
                         wop,
@@ -2583,7 +2611,15 @@ impl<'a, 'b> FnCtx<'a, 'b> {
     /// Bodies nest deeply, so what recurses here keeps little on the stack.
     #[partial]
     fn emit_body(&mut self, body: &Body<'_>, cur_depth: u64) -> Result<(), String> {
-        for stmt in body.clone() {
+        self.emit_region(body,cur_depth,false)
+    }
+
+    #[partial]
+    fn emit_region(&mut self,body:&Body<'_>,cur_depth:u64,reduce:bool)->Result<(),String>{
+        let mut seq=body.clone();
+        while !seq.is_empty(){
+            if reduce && self.checked(&mut seq,cur_depth)? {self.b.mir_rewritten=true;continue;}
+            let Some(stmt)=seq.next() else{break;};
             match stmt {
                 Statement::WithStorage(ptr_local, ty, inner) => {
                     let next_depth = self.emit_storage(ptr_local, ty, cur_depth)?;
@@ -2609,7 +2645,14 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     let l_top = self.b.new_label();
                     self.b.bind(l_top);
                     self.exits.push(l_top);
-                    self.emit_body(&inner, cur_depth)?;
+                    let reduce=!self.mir_uses.is_empty() && mir_opt::dense(&inner);
+                    if self.mir_uses.is_empty() || !self.fp_trace(&inner,cur_depth)? {
+                        let shared=if reduce{self.products(&inner)}else{None};
+                        let input=if let Some(ref buf)=shared{self.b.mir_rewritten=true;buf.as_body()}else{inner};
+                        let checks=if reduce{self.bounds(&input)}else{None};
+                        let code=if let Some(ref buf)=checks{self.b.mir_rewritten=true;buf.as_body()}else{input};
+                        self.emit_region(&code,cur_depth,reduce)?;
+                    }
                     let _ = self.exits.pop();
                     self.b.b(l_top);
                 }
@@ -2892,6 +2935,15 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 }
                 if let Some(key) = direct {
                     self.b.call_item(key);
+                    // The ordinary internal ABI takes up to six word arguments.
+                    // Only an indirect result consumes X8. Dispatch and external
+                    // calls retain their conservative implicit operands.
+                    if self.b.short_branches && key.kind == KIND_FUNCTION {
+                        if let Some(f) = self.b.fixups.last_mut() {
+                            f.arg_mask = ((1u32 << ((rcount as u32) & 7)).wrapping_sub(1))
+                                | if !rh.is_word && rh.size > 0 { 1u32 << RES_REG } else { 0 };
+                        }
+                    }
                 } else {
                     self.b.emit(blr(X16));
                 }
@@ -3040,8 +3092,17 @@ pub fn compile_function(
         foreign_adapters,
         armv80_atomics,
         short_branches,
-        relocatable,
+        relocatable,true,
     );
+    // Scalar improvements must not silently displace existing loop
+    // versions. Only compare both pipelines for functions we changed.
+    if let Ok(ref optimized)=compiled {
+        if optimized.mir_rewritten {
+            let plain=compile_body(types,func,callee,interner,foreign_adapters,armv80_atomics,
+                short_branches,relocatable,false)?;
+            if plain.versions>optimized.versions {return Ok(plain);}
+        }
+    }
     match compiled {
         Err(_) if is_never_finished(types, func, callee) => Ok(overflowing(short_branches, relocatable)),
         compiled => compiled,
@@ -3088,6 +3149,7 @@ fn compile_body(
     armv80_atomics: bool,
     short_branches: bool,
     relocatable: bool,
+    optimize:bool,
 ) -> Result<CodeBuf, String> {
     let mut env = types
         .instantiate(&func.generics, &callee.args)
@@ -3141,7 +3203,10 @@ fn compile_body(
         16,
     );
 
+    let mir_uses=if !optimize || is_opened || relocatable {Vec::new()}else{mir_opt::uses(func,homes.len())};
+    let limits=mir_opt::limits(func,mir_uses.len());
     let mut ctx = FnCtx {
+        mir_uses,limits,
         types,
         env,
         interner,
@@ -3249,6 +3314,14 @@ fn compile_body(
     ctx.b.vectorize_rows();
     ctx.b.vectorize_diff();
     ctx.b.outline_checks();
+    ctx.b.counted_loops();
+    ctx.b.narrow_arithmetic();
+    ctx.b.product_guards();
+    ctx.b.vectorize_tiles();
+    if ctx.next_opening == 0 {
+        let ranges: Vec<(u64, u64)> = ctx.homes.iter().map(|h| (h.depth, h.size)).collect();
+        ctx.b.guarded_scalar(&ranges);
+    }
     ctx.b.resolve_labels();
     Ok(ctx.b)
 }

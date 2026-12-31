@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Version the enclosing traversal of equal-sized, independent groups.
+//! Hoist validation, division and FPCR reads out of the group loop. Keep
+//! the last full group on the existing path to restore its live-outs.
+use super::{Scan,Prefix,ensure};
+use crate::arm64::*;
+
+impl<'a> Scan<'a> {
+    #[partial]
+    pub(super) fn stage(&self,out:&mut Prefix,first:usize,index:u32,start:u32,k:u32,i:u32,h:u32,
+                        m:u32,n:u32,base:u32,len:u32,count:u32)->Option<()> {
+        ensure(n>=4 && n<=0x1000_0000 && n&n.wrapping_sub(1)==0)?;
+        ensure(len==mov_reg(0,(len>>16)&31))?;
+        let at=first.checked_sub(6)?;
+        let mut s=Scan{code:self.code,pc:at,frame:self.frame,used:0,invariant:0,
+            writes:Vec::new(),loads:Vec::new()};
+        ensure(s.const32(X1)?==n)?;
+        s.take(cmp_reg(start,X1))?;
+        let exit=s.cond(Cond::Hs)?;
+        s.seq(&[movz(index,0,0),lsr_imm(X0,m,1)])?;
+        let slot=s.spill(X0,Width::B64)?;
+        ensure(s.pc==first && count==ldr_uoff(Width::B64,0,SP,slot))?;
+        s.pc=self.pc;
+        s.take(b_rel((first as i64).wrapping_sub(s.pc as i64)))?;
+        s.checked_add(start,start,m)?;
+        s.take(b_rel((at as i64).wrapping_sub(s.pc as i64)))?;
+        ensure(s.pc==exit)?;
+        // Repeated stages are only safe when the step divides the extent
+        // and the right half, left half and coefficients are disjoint.
+        // The original header unconditionally writes X1. X0 is only
+        // used below after the guards, and is killed in the last group.
+        // Keep v24..v31 free for vector arithmetic.
+        out.save(&[X2,X3,X4,X5,X9,X10,X11,X12]);
+        out.put(cmp_imm(start,0));out.guard(Cond::Ne);
+        out.put(cmp_imm(m,2));out.guard(Cond::Lo);
+        out.seq(&[sub_imm(X5,m,1),and_reg(X5,m,X5),cmp_imm(X5,0)]);out.guard(Cond::Ne);
+        out.seq(&[0xd53b_4405,cmp_imm(X5,0)]);out.guard(Cond::Ne);
+        out.seq(&[movz(X3,n&65535,0),movk(X3,n>>16,1),cmp_reg(m,X3)]);out.guard(Cond::Hs);
+        out.seq(&[len|X2,lsl_imm(X5,X3,1),add_reg(X5,X5,X3),cmp_reg(X2,X5)]);
+        out.guard(Cond::Lo);
+        out.put(lsl_imm(X5,X5,2));out.separate(base,X5,X1);
+        // X2 is the last start index, X3 points to coefficients, X4 is
+        // their byte step. Advancing X10 reaches the next group directly.
+        out.seq(&[sub_reg(X2,X3,m),udiv(X4,X3,m),lsl_imm(X4,X4,3),
+            lsl_imm(X3,X3,3),add_reg(X3,base,X3),lsl_imm(X5,m,2),
+            mov_reg(X9,base),lsl_imm(X0,X4,1),add_reg(X12,X0,X4),cmp_imm(m,8)]);
+        let small=out.words.len();out.put(NOP);
+        // A group of eight uses the same four complex coefficients
+        // throughout the stage. Hoist all four loads and both shuffles.
+        let larger=out.words.len();out.put(NOP);
+        out.seq(&[mov_reg(X11,X3),0xfd40_0164,0xfc64_6965,0xfc60_697c,0xfc6c_697d,
+            0x4ec5_3884,0x4edd_3b85,0x4e85_1886,0x4e85_5887]);
+        let eight=out.words.len();
+        out.seq(&[add_imm(X10,X9,32),0x4c40_8940,0x4c40_8922,
+            0x6e26_dc18,0x6e27_dc39,0x6e27_dc1a,0x6e26_dc3b,
+            0x4eb9_d718,0x4e3b_d75a,0x4e38_d440,0x4e3a_d461,
+            0x4eb8_d444,0x4eba_d465,0x4c00_8920,0x4c00_8944,
+            add_imm(X9,X9,64),add_imm(start,start,8),cmp_reg(start,X2)]);
+        out.repeat(eight,Cond::Lo);
+        out.guard(Cond::Hs);
+        let large=out.words.len();
+        *out.words.get_mut(larger)?=b_cond(Cond::Hi,large.wrapping_sub(larger) as i64);
+        // Pack additional pointers in unused upper halves of the saved
+        // D registers. The loop only touches V0..7 and V24..29.
+        let regs=[X9,X10,X16,X17,index,k,i,h];
+        for j in 2usize..8 {
+            let r=*regs.get(j)?;
+            out.put(0x4e18_1c10|(r<<5)|(j as u32));
+        }
+        // The number of full groups is a power of two. Use one gather
+        // for up to four independent groups, leaving exactly one group.
+        for shift in [2u32,1,0] {
+            let pairs=1usize<<shift;
+            out.seq(&[sub_reg(X1,X2,start),cmp_reg(X1,m)|(shift<<10)]);
+            let bypass=out.words.len();out.put(NOP);
+            let outer=out.words.len();
+            for j in 1..pairs.wrapping_mul(2) {
+                out.put(add_reg(*regs.get(j)?,*regs.get(j.wrapping_sub(1))?,X5));
+            }
+            out.seq(&[mov_reg(X11,X3),lsr_imm(X1,m,3)]);
+            let vec=out.words.len();
+            // Four independent coefficient loads. ZIP1 and UZP form the
+            // two vectors consumed by all butterflies at this offset.
+            out.seq(&[0xfd40_0164,0xfc64_6965,0xfc60_697c,0xfc6c_697d,
+                0x4c40_8940,0x4c40_8922,0x8b04_096b,0x4ec5_3884,0x4edd_3b85,
+                0x4e85_1886,0x4e85_5887]);
+            for j in 0..pairs {
+                let left=*regs.get(j.wrapping_mul(2))?<<5;
+                let right=*regs.get(j.wrapping_mul(2).wrapping_add(1))?<<5;
+                if j!=0 {out.seq(&[0x4c40_8800|right,0x4c40_8802|left]);}
+                out.seq(&[0x6e26_dc18,0x6e27_dc39,0x6e27_dc1a,0x6e26_dc3b,
+                    0x4eb9_d718,0x4e3b_d75a,0x4e38_d440,0x4e3a_d461,
+                    0x4eb8_d444,0x4eba_d465,0x4c9f_8800|left,0x4c9f_8804|right]);
+            }
+            out.put(subs_imm(X1,X1,1));out.repeat(vec,Cond::Ne);
+            let last=*regs.get(pairs.wrapping_mul(2).wrapping_sub(1))?;
+            out.seq(&[mov_reg(X9,last),add_reg(start,start,m)|(shift<<10)]);
+            if shift==2 {
+                out.seq(&[sub_reg(X1,X2,start),cmp_reg(X1,m)|(shift<<10)]);
+                out.repeat(outer,Cond::Hs);
+            }
+            let after=out.words.len();
+            *out.words.get_mut(bypass)?=b_cond(Cond::Lo,after.wrapping_sub(bypass) as i64);
+        }
+        for j in 2usize..8 {
+            let r=*regs.get(j)?;
+            out.put(0x4e18_3e00|((j as u32)<<5)|r);
+        }
+        out.put(cmp_reg(start,X2));out.guard(Cond::Eq);
+        let tiny=out.words.len();
+        *out.words.get_mut(small)?=b_cond(Cond::Lo,tiny.wrapping_sub(small) as i64);
+        // For a single pair use LD4 to group four adjacent butterflies.
+        // For two pairs keep two strided coefficients in registers.
+        out.put(cmp_imm(m,4));
+        let two=out.words.len();out.put(NOP);
+        out.put(cmp_imm(X2,8));
+        let few=out.words.len();out.put(NOP);
+        out.seq(&[0x4d60_c866,lsr_imm(X1,X2,3)]);
+        let four=out.words.len();
+        out.seq(&[0x4c40_0920,0x6e26_dc5a,0x6e27_dc7b,0x6e27_dc5c,0x6e26_dc7d,
+            0x4ebb_d75a,0x4e3d_d79c,0x4eba_d402,0x4ebc_d423,0x4e3a_d400,0x4e3c_d421,
+            0x4c9f_0920,add_imm(start,start,8),subs_imm(X1,X1,1)]);
+        out.repeat(four,Cond::Ne);
+        let end=out.words.len();out.put(NOP);
+        let duo=out.words.len();
+        *out.words.get_mut(two)?=b_cond(Cond::Eq,duo.wrapping_sub(two) as i64);
+        out.seq(&[mov_reg(X11,X3),0x0dc4_8564,0x4dc4_8564,0x4e85_1886,0x4e85_5887]);
+        let pair=out.words.len();
+        out.seq(&[add_imm(X10,X9,16),0x0c40_8942,0x0c40_8920,
+            0x2e26_dc5a,0x2e27_dc7b,0x2e27_dc5c,0x2e26_dc7d,
+            0x0ebb_d75a,0x0e3d_d79c,0x0eba_d402,0x0ebc_d423,0x0e3a_d400,0x0e3c_d421,
+            0x0c00_8920,0x0c00_8942,add_imm(X9,X9,32),add_imm(start,start,4),cmp_reg(start,X2)]);
+        out.repeat(pair,Cond::Lo);
+        out.guard(Cond::Hs);
+        let rest=out.words.len();
+        *out.words.get_mut(few)?=b_cond(Cond::Lo,rest.wrapping_sub(few) as i64);
+        *out.words.get_mut(end)?=b_rel(rest.wrapping_sub(end) as i64);
+        out.seq(&[add_reg(X10,X9,X5),mov_reg(X11,X3),lsr_imm(X1,m,1)]);
+        let scalar=out.words.len();
+        out.seq(&[0x2d40_0540,0x2d40_0d62,0x2d40_1524,add_reg(X11,X11,X4),
+            fmul(false,6,0,2),fmul(false,7,1,3),fmul(false,28,0,3),fmul(false,29,1,2),
+            fsub(false,6,6,7),fadd(false,7,28,29),
+            fadd(false,0,4,6),fadd(false,1,5,7),fsub(false,2,4,6),fsub(false,3,5,7),
+            0x2c81_0520,0x2c81_0d42,subs_imm(X1,X1,1)]);
+        out.repeat(scalar,Cond::Ne);
+        out.seq(&[mov_reg(X9,X10),add_reg(start,start,m),cmp_reg(start,X2)]);
+        out.repeat(rest,Cond::Lo);
+        Some(())
+    }
+}

@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Carry propagation from the high bit down is an increment in reversed
+//! order. Replace it with RBIT, and exchange the two u32 lanes together.
+use super::{Scan,Prefix,ensure};
+use crate::arm64::*;
+
+impl<'a> Scan<'a> {
+    fn pair_offset(&mut self,a:u32,k:u32,d:u32)->Option<u32> {
+        self.seq(&[movz(X0,2,0),lsl_imm(X9,a,1),umulh(X10,X0,a)])?;
+        self.checked_product(d)?;
+        self.checked_add(d,d,k)?;
+        self.bounds(d)
+    }
+
+    #[partial]
+    pub(super) fn reverse_pairs(&mut self,out:&mut Prefix,edge:usize)->Option<()> {
+        let first=self.pc;
+        let n=self.const32(X1)?;
+        ensure(n>=16 && n<=0x1000_0000 && n&n.wrapping_sub(1)==0)?;
+        let index=self.reg_at(0,5)?;
+        self.take(cmp_reg(index,X1))?;
+        let end=self.cond(Cond::Hs)?;
+        let i=self.dest()?;
+        self.seq(&[mov_reg(i,index),add_imm(index,index,1)])?;
+        if self.word()?&31==X9 {
+            ensure(self.const32(X9)?==n>>1)?;
+            self.take(mov_reg(X17,X9))?;
+        } else {ensure(self.const32(X17)?==n>>1)?;}
+        let rev=self.reg_at(0,5)?;
+        self.seq(&[and_reg(X0,rev,X17),cmp_imm(X0,0),b_cond(Cond::Eq,4),
+            eor_reg(rev,rev,X17),lsr_imm(X17,X17,1),b_rel(-5),eor_reg(X0,rev,X17)])?;
+        let j=self.dest()?;
+        self.seq(&[mov_reg(j,X0),mov_reg(rev,X0),cmp_reg(i,X0)])?;
+        ensure(self.cond(Cond::Hs)?==first)?;
+        let k0=self.dest()?;self.take(movz(k0,0,0))?;
+        let inner=self.pc;
+        self.take(cmp_imm(k0,2))?;
+        ensure(self.pc==edge && self.cond(Cond::Hs)?==first)?;
+        let k=self.dest()?;
+        self.seq(&[mov_reg(k,k0),add_imm(k0,k0,1)])?;
+        let d=self.reg_at(4,0)?;
+        let bound=self.pair_offset(i,k,d)?;
+        let base=(self.word()?>>5)&31;self.stable(base)?;
+        let pair=(d<<16)|(base<<5);
+        self.take(0xb860_7809|pair)?;
+        let tmp=self.spill(X9,Width::B32)?;
+        ensure(self.pair_offset(j,k,d)?==bound)?;
+        let v=self.dest()?;self.take(0xb860_7800|pair|v)?;
+        ensure(self.pair_offset(i,k,d)?==bound)?;
+        self.take(0xb820_7800|pair|v)?;
+        ensure(self.pair_offset(j,k,d)?==bound)?;
+        self.seq(&[mov_reg(X11,d),add_reg(X10,base,d)|0x800,
+            ldr_uoff(Width::B32,X9,SP,tmp),str_uoff(Width::B32,X9,X10,0)])?;
+        self.take(b_rel((inner as i64).wrapping_sub(self.pc as i64)))?;
+        ensure(self.pc==end)?;
+        // For n=2^bits, clearing bit ceil(bits/2) in all ones produces
+        // an index strictly less than its reversal. Resume there so that
+        // a guaranteed swap recreates the final metadata and all spills.
+        let mut bits=0u32;
+        for b in 4u32..29u32 {if n==1u32<<b {bits=b;}}
+        ensure(bits>=4)?;
+        let last=n.wrapping_sub(1).wrapping_sub(1u32<<(bits.wrapping_add(1)>>1));
+        // Separate branch sites for the eight low-bit patterns: the
+        // reversed high bits determine which swaps are usually skipped.
+        let last=last.wrapping_sub(last.wrapping_sub(1)&7);
+        let shift=64u32.wrapping_sub(bits);
+        out.save(&[X0,X1,X9,X10]);
+        out.put(cmp_imm(index,1));out.guard(Cond::Ne);
+        out.put(cmp_imm(rev,0));out.guard(Cond::Ne);
+        out.seq(&[bound|X1,movz(X9,n&65535,0),movk(X9,n>>16,1),lsl_imm(X9,X9,1),cmp_reg(X1,X9)]);
+        out.guard(Cond::Lo);
+        out.put(lsl_imm(X9,X9,2));out.separate(base,X9,X0);
+        out.seq(&[movz(X1,last&65535,0),movk(X1,last>>16,1)]);
+        let top=out.words.len();
+        let u=(index<<16)|(base<<5);
+        let v=base<<5;
+        for _ in 0u32..8u32 {
+            out.seq(&[0xdac0_0000|(index<<5),lsr_imm(X0,X0,shift),cmp_reg(index,X0),
+            b_cond(Cond::Hs,5),0xf860_7809|u,0xf860_780a|v,
+            0xf820_780a|u,0xf820_7809|v,add_imm(index,index,1)]);
+        }
+        out.put(cmp_reg(index,X1));
+        out.repeat(top,Cond::Lo);
+        out.seq(&[sub_imm(X0,index,1),0xdac0_0000|(rev&31),lsr_imm(rev,rev,shift)]);
+        Some(())
+    }
+}

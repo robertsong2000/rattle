@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: Apache-2.0
+//! A table indexed by bit slices of big-endian triples. Each extracted
+//! field may start anywhere in the packed word. Load the table only after
+//! validating its entire accessible range and the four output streams.
+use super::{Scan,Prefix,ensure};
+use crate::arm64::*;
+
+impl<'a> Scan<'a>{
+    fn displacement(&mut self,r:u32,k:u32,d:u32)->Option<()>{
+        self.take(mov_reg(X0,r))?;
+        match k{
+            1=>self.take(0xb27f_7be1)?,
+            2=>self.seq(&[movz(X1,65533,0),movk(X1,65535,1)])?,
+            3=>self.take(0xb27e_77e1)?,
+            _=>return None,
+        }
+        self.seq(&[movk(X1,65535,2),movk(X1,65535,3),cmp_reg(X0,X1)])?;self.cond(Cond::Hi)?;
+        if self.word()?==add_imm(X0,r,k){self.seq(&[add_imm(X0,r,k),mov_reg(d,X0)])}
+        else{self.take(add_imm(d,r,k))}
+    }
+    fn join_bytes(&mut self,t:u32,r:u32,slot:u32)->Option<()>{
+        let read=ldr_uoff(Width::B64,X0,SP,slot);
+        self.seq(&[mvn_reg(X0,r),mov_reg(X17,X0),read,cmp_reg(X0,X17)])?;
+        self.cond(Cond::Hi)?;
+        self.seq(&[read,add_reg(X0,X0,t)])
+    }
+    #[partial]
+    pub(super) fn fields_map(&mut self,end:usize,p:&mut Prefix)->Option<()>{
+        let n=self.const32(X1)?;ensure(n>=17 && n<=0x100_0000)?;
+        let i=self.reg((self.word()?>>5)&31)?;
+        self.take(cmp_reg(i,X1))?;self.cond(Cond::Hs)?;
+        let k=self.dest()?;
+        self.seq(&[mov_reg(k,i),add_imm(i,i,1),movz(X0,3,0),mul(X9,X0,k),umulh(X10,X0,k)])?;
+        let t=self.reg(self.code.get(self.pc.wrapping_add(1))?&31)?;
+        self.checked_product(t)?;
+        self.seq(&[mvn_reg(X0,t),mov_reg(X17,X0)])?;
+        let offset=self.imm(X0)?;ensure(offset<=4095)?;
+        self.take(cmp_reg(X0,X17))?;self.cond(Cond::Hi)?;
+        let data=self.dest()?;self.take(add_imm(data,t,offset))?;
+        let len=self.span(data)?;let src=self.stream_base(data,true)?;
+        self.seq(&[mov_reg(X0,X9),movz(X1,1,1),mul(X9,X9,X1),umulh(X10,X0,X1)])?;
+        self.checked_product(t)?;let high=self.spill(t,Width::B64)?;
+        self.displacement(data,1,t)?;
+        ensure(self.span(t)?==len && self.stream_base(t,true)?==src)?;
+        self.seq(&[mov_reg(X0,X9),movz(X1,256,0),lsl_imm(X9,X9,8),umulh(X10,X0,X1)])?;
+        self.checked_product(t)?;self.join_bytes(t,t,high)?;
+        let mid=self.spill(X0,Width::B64)?;
+        self.displacement(data,2,t)?;
+        ensure(self.span(t)?==len && self.stream_base(t,true)?==src)?;
+        self.take(mov_reg(t,X9))?;self.join_bytes(t,X9,mid)?;
+        self.take(mov_reg(data,X0))?;
+        let mut offsets=Vec::new();let mut dst=0;let mut cap=0;
+        for lane in 0..4u32{
+            let op=self.read()?;
+            let shift=(op>>16)&63;
+            if lane==0{
+                ensure(op==lsr_imm(t,X0,shift) && shift>=18 && shift<24)?;
+            }else if op!=ubfm64(t,data,0,5){
+                ensure(shift>0 && shift<24 && op==lsr_imm(X0,data,shift))?;
+                self.take(ubfm64(t,X0,0,5))?;
+            }
+            offsets.push(shift);
+            ensure(self.span(t)?==len)?;
+            let a=(self.word()?>>5)&31;ensure(self.stable(a)?==src)?;
+            let v=if lane==3{data}else{X17};
+            self.seq(&[add_imm(X10,a,8),0x3860_6940|(t<<16)|v,
+                movz(X0,4,0),lsl_imm(X9,k,2),umulh(X10,X0,k)])?;
+            self.checked_product(t)?;
+            if lane!=0{self.displacement(t,lane,t)?;}
+            let bound=self.span(t)?;
+            let base=(self.word()?>>5)&31;let arg=self.stable(base)?;
+            self.take(0x3820_6800|(t<<16)|(base<<5)|v)?;
+            ensure(lane==0 || (arg==dst && bound==cap))?;
+            dst=arg;cap=bound;
+        }
+        ensure(self.pc==end && self.disjoint())?;
+        p.save(&[X0,X1,X2,X3,X4,X5,X9,X10]);
+        p.put(cmp_imm(i,0));p.guard(Cond::Ne);
+        let input=(offset+n*3).max(64);let output=n*4;
+        for (v,r,bound) in [(input,X9,len),(output,X10,cap)]{
+            p.seq(&[movz(r,v&65535,0),movk(r,v>>16,1),bound|X5,cmp_reg(r,X5)]);p.guard(Cond::Hi);
+        }
+        p.seq(&[src|X0,dst|X1,adds_imm(X0,X0,8)]);p.guard(Cond::Hs);
+        p.separate(X0,X9,X5);p.separate(X1,X10,X5);
+        p.seq(&[cmp_reg(X1,X9),b_cond(Cond::Hs,3),cmp_reg(X0,X10)]);p.guard(Cond::Lo);
+        let groups=(n-1)/16;
+        p.seq(&[movz(X3,groups&65535,0),movk(X3,groups>>16,1),lsl_imm(i,X3,4),
+            add_imm(X2,X0,offset),0x4c40_2000,0x4f01_e7e7]);
+        let top=p.words.len();
+        p.put(0x4cdf_4044);
+        for (j,&shift) in offsets.iter().enumerate(){
+            let r=6-shift/8;let bits=shift%8;let target=28+j as u32;
+            if bits==0{p.put(0x4ea0_1c00|(r<<16)|(r<<5)|target);}
+            else if bits>2 && r>4{
+                p.put(0x4f00_5400|((16-bits)<<16)|((r-1)<<5)|target);
+                p.put(0x6f00_1400|((16-bits)<<16)|(r<<5)|target);
+            }else{p.put(0x6f00_0400|((16-bits)<<16)|(r<<5)|target);}
+            p.put(0x4e27_1c00|(target<<5)|target);
+            p.put(0x4e00_6000|(target<<16)|target);
+        }
+        p.seq(&[0x4c9f_003c,subs_imm(X3,X3,1)]);p.repeat(top,Cond::Ne);p.finish();Some(())
+    }
+}

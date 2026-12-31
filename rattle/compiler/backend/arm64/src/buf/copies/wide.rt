@@ -95,11 +95,13 @@ impl CodeBuf {
     #[partial]
     pub(super) fn combine_loads(&mut self, targets: &[bool], remove: &mut [bool], final_pass: bool) {
         let mut protected = vec![false; self.words.len()];
+        let mut masks = vec![0x1_413fu32; self.words.len()];
         let mut call = vec![false; self.words.len()];
         for fix in &self.fixups {
             if let Some(x) = protected.get_mut(fix.word_idx) { *x = true; }
             if let crate::buf::FixupKind::Branch { link: true } = fix.kind {
                 if let Some(x) = call.get_mut(fix.word_idx) { *x = true; }
+                if let Some(m) = masks.get_mut(fix.word_idx) { *m = fix.arg_mask; }
             }
             if let Some(x) = protected.get_mut(fix.word_idx.wrapping_add(1)) { *x = true; }
         }
@@ -288,7 +290,7 @@ impl CodeBuf {
                 } else if call.get(i).copied().unwrap_or(false) || w == blr(X16) {
                     // X0..5 arguments, X8 return area, X14 dispatch, X16 target.
                     // No promoted caller-saved value lives across an actual call.
-                    live = (u32::MAX << 18) | 0x1_413f;
+                    live = (u32::MAX << 18) | masks.get(i).copied().unwrap_or(0x1_413f);
                 } else if w & 0xffe0_001f == 0xd420_0000 {
                     live = 0;
                 } else if w == mov_sp(SP, FP) {

@@ -16,12 +16,22 @@ pub(super) fn allocate(
     slots: &mut [Slot], accesses: &[Option<(u64, bool, u32)>],
     incoming: &[(usize, usize)], stops: &[bool], wide: bool,
     calls: &[usize], setup: &[(usize, usize)], busy: u32,
-    args_end: usize, frame: u64, spills: &mut Vec<(usize, u32, u32)>,
+    args_end: usize, frame: u64, use_depth:bool, spills: &mut Vec<(usize, u32, u32)>,
 ) -> Option<u32> {
     let mut regions = Vec::new();
     for _ in 0..slots.len() {
         regions.push(Region { pcs: Vec::new(), uses: Vec::new() });
     }
+    // Estimate loop pressure with a difference array over back edges.
+    // Cap the weight because several latches can share one header.
+    let mut hot=vec![0i32;accesses.len().wrapping_add(1)];
+    for &(dest,source) in incoming {
+        if !use_depth || dest>=source {continue;}
+        *hot.get_mut(dest)?+=1;
+        *hot.get_mut(source.wrapping_add(1))?-=1;
+    }
+    let mut level=0i32;
+    for t in &mut hot {level+=*t;*t=level.min(3);}
     let mut pred = vec![usize::MAX; accesses.len()];
     for (j, &(dest, _)) in incoming.iter().enumerate() {
         if let Some(p) = pred.get_mut(dest) { *p = (*p).min(j); }
@@ -37,7 +47,7 @@ pub(super) fn allocate(
     let mut work = Vec::new();
     let mut dead = Vec::new();
     let mut order = Vec::new();
-    let mut budget = accesses.len().saturating_mul(96);
+    let mut budget = accesses.len().saturating_mul(384).min(3000000);
     for (i, region) in regions.iter_mut().enumerate() {
         let s = *slots.get(i)?;
         let writes = region.pcs.len();
@@ -64,7 +74,9 @@ pub(super) fn allocate(
         // reloads on every iteration. Cap the lifetime penalty for these.
         let limit = if s.reads >= 3 { 64 } else { 160 };
         let span = region.pcs.len().max(10).min(limit);
-        let score = s.reads.wrapping_add(writes).wrapping_mul(4096).checked_div(span)?;
+        let mut weight=s.reads.wrapping_add(writes);
+        for &pc in &region.uses {weight=weight.wrapping_add(*hot.get(pc)? as usize);}
+        let score=weight.wrapping_mul(4096).checked_div(span)?;
         order.push((usize::MAX.wrapping_sub(score), i));
     }
     order.sort_unstable();

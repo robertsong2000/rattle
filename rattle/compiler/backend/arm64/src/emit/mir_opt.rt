@@ -1,0 +1,484 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Reduce checked MIR operations before frame promotion. A tuple or a
+//! predicate can disappear only if all its uses are in the matched region.
+use super::*;
+use mir::{AllStatements,Mode,WideOp};
+
+fn read(a:&mut [u32],op:Operand){
+    if let Operand::Copy(i)=op {if let Some(n)=a.get_mut(i as usize){*n=n.saturating_add(1);}}
+}
+fn generic(a:&mut [u32],g:GenericArg){
+    match g {GenericArg::FromTable(op)|GenericArg::TablePart(op,_)=>read(a,op),_=>{}}
+}
+#[partial]
+fn function(a:&mut [u32],f:FunctionRef<'_>){
+    match f{
+        FunctionRef::Function(_,args)=>for x in args{generic(a,x);},
+        FunctionRef::Method(g,_,_,args)=>{generic(a,g);for x in args{generic(a,x);}},
+        FunctionRef::Indirect(x)|FunctionRef::IndirectC(x)=>read(a,x)
+    }
+}
+#[partial]
+fn place(a:&mut [u32],p:Place<'_>){
+    read(a,p.pointer);
+    for x in p.projections {
+        if let Projection::Element(op)|Projection::Further(op)=x{read(a,op);}
+    }
+}
+#[partial]
+pub(super) fn uses(func:&Function<'_>,size:usize)->Vec<u32>{
+    if !matches!(func.entry,Entry::Start) || size<12{return Vec::new();}
+    let mut count=vec![0u32;size];let a=&mut count;
+    for s in AllStatements::new(func.body.clone()){
+        match s{
+            Statement::Assign(_,r)=>match r{
+                Rvalue::Operand(x)|Rvalue::Unary(_,_,x)|Rvalue::Cast(_,_,x)|Rvalue::TruncatingCast(_,_,x)
+                |Rvalue::SaturatingCast(_,_,x)|Rvalue::BitCast(_,_,x)|Rvalue::RoundingCast(_,_,_,x)
+                |Rvalue::ChooseBits(_,x)|Rvalue::Extract(x,_,_)|Rvalue::VariantOf(x)=>read(a,x),
+                Rvalue::Binary(_,_,x,y)=>{read(a,x);read(a,y);}
+                Rvalue::MulAdd(_,_,x,y,z)=>{read(a,x);read(a,y);read(a,z);}
+                Rvalue::Construct(_,_,args)|Rvalue::Intrinsic(_,args)=>for x in args{read(a,x);},
+                Rvalue::Load(p)|Rvalue::AddressOf(p)|Rvalue::VariantAt(p)=>place(a,p),
+                Rvalue::SizeFrom(g)|Rvalue::AlignFrom(g)=>generic(a,g),
+                Rvalue::IsSame(g,h)=>{generic(a,g);generic(a,h);}
+                Rvalue::FunctionPointer(f)=>function(a,f),
+                Rvalue::SizeOf(_)|Rvalue::AlignOf(_)|Rvalue::ConstValue(_)|Rvalue::CFunctionPointer(_)
+                |Rvalue::TablePointer(_)|Rvalue::StaticPointer(_)|Rvalue::ThreadLocalPointer(_)=>{}
+            },
+            Statement::Cond(x,_,_)|Statement::Switch(x,_,_)|Statement::Return(x)=>read(a,x),
+            Statement::Call(_,f,args)=>{function(a,f);for x in args{read(a,x);}}
+            Statement::Bulk(_,_,args)=>for x in args{read(a,x);},
+            Statement::ReadConstant(_,g,_,_)=>generic(a,g),
+            Statement::Store(p,x)=>{place(a,p);read(a,x);}
+            Statement::WithWitness(..)|Statement::Vector(..)|Statement::Label(_)=>return Vec::new(),
+            _=>{}
+        }
+    }
+    count
+}
+
+#[partial]
+pub(super) fn dense(body:&Body<'_>)->bool{
+    let mut products=0;
+    // Leave uninterrupted reductions to the existing NEON planner.
+    let mut divergent=false;
+    for stmt in body.clone(){
+        match stmt {
+            Statement::Assign(_,Rvalue::Intrinsic(Intrinsic::Wide(WideOp::OverflowingMul,_),_))=>products+=1,
+            Statement::Loop(_)|Statement::Block(_)=>return false,
+            Statement::Store(..)=>divergent=true,
+            Statement::Cond(_,a,b)=>if matches!(a.clone().next(),Some(Statement::Exit(0)))
+                || matches!(b.clone().next(),Some(Statement::Exit(0))){divergent=true;},
+            _=>{}
+        }
+    }
+    products>=4 && divergent
+}
+
+impl<'a,'b> FnCtx<'a,'b>{
+    fn reads(&self,d:Local,n:u32)->bool{self.mir_uses.get(d as usize)==Some(&n)}
+    #[partial]
+    fn panic_guard<'m>(&self,b:&mut Body<'m>,flag:Local)->Option<Body<'m>>{
+        let Statement::Cond(Operand::Copy(k),yes,no)=b.next()? else{return None;};
+        if k!=flag || !self.reads(flag,1) || !no.is_empty()
+            || !matches!(yes.clone().last(),Some(Statement::Unreachable|Statement::Abort(_))) {return None;}
+        Some(yes)
+    }
+    #[partial]
+    pub(super) fn checked<'m>(&mut self,seq:&mut Body<'m>,depth:u64)->Result<bool,String>{
+        let mut b=seq.clone();
+        let Some(Statement::Assign(pair,rv))=b.next() else{return Ok(false);};
+        let (a,y,d,cold,ok)=match rv{
+            Rvalue::Binary(BinaryOp::Gt,Ty::Usize,a,Operand::Constant(_,bound))=>{
+                let Some(cold)=self.panic_guard(&mut b,pair) else{return Ok(false);};
+                let Some(Statement::Assign(d,Rvalue::Binary(BinaryOp::Add(Mode::Strict),Ty::Usize,x,Operand::Constant(_,k))))=b.next() else{return Ok(false);};
+                if a!=x || k!=!bound{return Ok(false);}
+                self.load_word(a,X0);
+                if k<4096{self.b.emit(0xb100_0009|((k as u32)<<10));}
+                else{self.b.load_imm(X1,k);self.b.emit(adds_reg(X9,X0,X1));}
+                let normal=self.b.new_label();self.b.b_cond(Cond::Lo,normal);
+                self.emit_body(&cold,depth)?;self.b.bind(normal);
+                self.store_word(d,X9);*seq=b;return Ok(true);
+            }
+            // Signed add/sub overflow is expressed as two sign comparisons
+            // and an inequality. Keep the wrapped value even on failure.
+            Rvalue::Binary(op,t,a,y) if matches!(t,Ty::Int(IntTy::I32|IntTy::I64)) && matches!(op,
+                    BinaryOp::Add(Mode::Wrapping)|BinaryOp::Sub(Mode::Wrapping))=>{
+                let sub=matches!(op,BinaryOp::Sub(_));
+                let Some(Statement::Assign(c,Rvalue::Binary(test,st,Operand::Copy(s),lhs)))=b.next()
+                    else{return Ok(false);};
+                if t!=st || s!=pair || lhs!=a || a==Operand::Copy(pair) || y==Operand::Copy(pair)
+                    || !self.reads(c,1) || test!=(if sub{BinaryOp::Gt}else{BinaryOp::Lt}) {return Ok(false);}
+                let wide=t==Ty::Int(IntTy::I64);
+                let sign=if let Operand::Constant(_,k)=y {Operand::Constant(Ty::Bool,(k>>(if wide{63}else{31}))&1)}else{
+                    let Some(Statement::Assign(neg,Rvalue::Binary(BinaryOp::Lt,rt,rhs,Operand::Constant(_,0))))=b.next()
+                        else{return Ok(false);};
+                    if rt!=t || rhs!=y || !self.reads(neg,1){return Ok(false);}
+                    Operand::Copy(neg)
+                };
+                let Some(Statement::Assign(f,Rvalue::Binary(BinaryOp::Ne,Ty::Bool,Operand::Copy(l),sg)))=b.next()
+                    else{return Ok(false);};
+                if l!=c || sg!=sign{return Ok(false);}
+                let Some(cold)=self.panic_guard(&mut b,f) else{return Ok(false);};
+                self.load_word(a,X0);self.load_word(y,X1);
+                if !wide && arithmetic(&self.limits,op,a,y).is_some(){
+                    self.b.emit(if sub{0x4b01_0009}else{0x0b01_0009});
+                    self.store_word(pair,X9);*seq=b;return Ok(true);
+                }
+                self.b.emit(if wide{if sub{subs_reg(X9,X0,X1)}else{adds_reg(X9,X0,X1)}}else if sub{0x6b01_0009}else{0x2b01_0009});
+                self.store_word(pair,X9);
+                let normal=self.b.new_label();self.b.b_cond(Cond::Vc,normal);
+                self.emit_body(&cold,depth)?;self.b.bind(normal);
+                *seq=b;return Ok(true);
+            }
+            Rvalue::Intrinsic(Intrinsic::Wide(WideOp::OverflowingMul,_),mut args)=>{
+                let (Some(a),Some(y))=(args.next(),args.next()) else{return Ok(false);};
+                let Some(Statement::Assign(f,Rvalue::Extract(Operand::Copy(p),0,1)))=b.next() else{return Ok(false);};
+                let Some(cold)=self.panic_guard(&mut b,f) else{return Ok(false);};
+                let Some(Statement::Assign(d,Rvalue::Extract(Operand::Copy(q),0,0)))=b.next() else{return Ok(false);};
+                if p!=pair || q!=pair || !self.reads(pair,2){return Ok(false);}
+                (a,y,d,cold,Cond::Eq)
+            }
+            Rvalue::Binary(BinaryOp::Gt,Ty::Int(IntTy::U32),x,Operand::Constant(_,bound))=>{
+                let Some(cold)=self.panic_guard(&mut b,pair) else{return Ok(false);};
+                let Some(Statement::Assign(d,Rvalue::Binary(BinaryOp::Add(Mode::Strict),Ty::Int(IntTy::U32),a,y)))=b.next() else{return Ok(false);};
+                let Operand::Constant(_,k)=y else{return Ok(false);};
+                if a!=x || k>0xffff_ffff || bound!=0xffff_ffff-k{return Ok(false);}
+                (a,y,d,cold,Cond::Lo)
+            }
+            Rvalue::Unary(UnaryOp::Not,Ty::Int(IntTy::U32),y)=>{
+                let Some(Statement::Assign(f,Rvalue::Binary(BinaryOp::Gt,Ty::Int(IntTy::U32),a,Operand::Copy(p))))=b.next() else{return Ok(false);};
+                let Some(cold)=self.panic_guard(&mut b,f) else{return Ok(false);};
+                let Some(Statement::Assign(d,Rvalue::Binary(BinaryOp::Add(Mode::Strict),Ty::Int(IntTy::U32),x,z)))=b.next() else{return Ok(false);};
+                if p!=pair || x!=a || z!=y || !self.reads(pair,1){return Ok(false);}
+                (a,y,d,cold,Cond::Lo)
+            }
+            Rvalue::Unary(UnaryOp::Not,Ty::Usize,y)=>{
+                let Some(Statement::Assign(f,Rvalue::Binary(BinaryOp::Gt,Ty::Usize,a,Operand::Copy(p))))=b.next() else{return Ok(false);};
+                let Some(cold)=self.panic_guard(&mut b,f) else{return Ok(false);};
+                let Some(Statement::Assign(d,Rvalue::Binary(BinaryOp::Add(Mode::Strict),Ty::Usize,x,z)))=b.next() else{return Ok(false);};
+                if p!=pair || x!=a || z!=y || !self.reads(pair,1){return Ok(false);}
+                (a,y,d,cold,Cond::Lo)
+            }
+            _=>return Ok(false)
+        };
+        let ty=self.operand_ty(a)?;
+        let t=self.scalar_ty_of(ty);
+        if !matches!(t,Ty::Usize|Ty::Int(IntTy::I32|IntTy::I64|IntTy::U32|IntTy::U64)){return Ok(false);}
+        self.load_word(a,X0);self.load_word(y,X1);
+        if t==Ty::Int(IntTy::U32){
+            if let (Some(x),Some(y))=(limit(&self.limits,a),limit(&self.limits,y)){
+                let add=ok==Cond::Lo;
+                if matches!(if add{x.checked_add(y)}else{x.checked_mul(y)},Some(n) if n<=0xffff_ffff){
+                    self.b.emit(if add{0x0b01_0009}else{0x1b01_7c09});
+                    self.store_word(d,X9);*seq=b;return Ok(true);
+                }
+            }
+        }
+        if t==Ty::Int(IntTy::I32) && arithmetic(&self.limits,BinaryOp::Mul(Mode::Wrapping),a,y).is_some(){
+            self.b.emit(0x1b01_7c09);self.store_word(d,X9);*seq=b;return Ok(true);
+        }
+        if matches!(t,Ty::Usize|Ty::Int(IntTy::U64)) {
+            if let (Some(x),Some(y))=(limit(&self.limits,a),limit(&self.limits,y)){
+                let add=ok==Cond::Lo;
+                if (if add{x.checked_add(y)}else{x.checked_mul(y)}).is_some(){
+                    self.b.emit(if add{add_reg(X9,X0,X1)}else{mul(X9,X0,X1)});
+                    self.store_word(d,X9);*seq=b;return Ok(true);
+                }
+            }
+        }
+        if ok==Cond::Lo {
+            self.b.emit(if t==Ty::Int(IntTy::U32){0x2b01_0009}else{adds_reg(X9,X0,X1)});
+        }
+        else if t==Ty::Int(IntTy::I64){
+            self.b.emit(mul(X9,X0,X1));self.b.emit(smulh(X10,X0,X1));
+            self.b.emit(asr_imm(X11,X9,63));self.b.emit(cmp_reg(X10,X11));
+        }
+        else if matches!(t,Ty::Int(IntTy::I32|IntTy::U32)){
+            let signed=matches!(t,Ty::Int(IntTy::I32));
+            self.b.emit(if signed{0x9b21_7c09}else{0x9ba1_7c09});
+            self.b.emit(if signed{0xeb29_c13f}else{0xeb29_413f});
+        }else{
+            self.b.emit(mul(X9,X0,X1));self.b.emit(umulh(X10,X0,X1));self.b.emit(cmp_imm(X10,0));
+        }
+        let normal=self.b.new_label();
+        self.b.b_cond(ok,normal);
+        self.emit_body(&cold,depth)?;
+        self.b.bind(normal);
+        self.store_word(d,X9);
+        *seq=b;Ok(true)
+    }
+}
+
+// A source position belongs only to the exceptional edge. Sink it there.
+// A surviving check dominates later identical tests on the straight path.
+impl<'a,'b> FnCtx<'a,'b>{
+    #[partial]
+    pub(super) fn bounds(&self,body:&Body<'_>)->Option<mir::BodyBuf>{
+        if body.byte_len()<64{return None;}
+        let mut input=body.clone();let mut out=mir::BodyBuf::new();
+        let mut proven:Vec<(Operand,Operand)>=Vec::new();let mut count=0;
+        while let Some(s)=input.next(){
+            match &s{
+                Statement::Assign(d,_)=>proven.retain(|&(i,n)|i!=Operand::Copy(*d) && n!=Operand::Copy(*d)),
+                Statement::Store(..)=>{}
+                Statement::Cond(_,a,b) if b.is_empty() && matches!(a.clone().last(),
+                    Some(Statement::Unreachable|Statement::Abort(_)|Statement::Exit(_)))=>{}
+                _=>proven.clear()
+            }
+            if let Statement::Assign(pos,Rvalue::Construct(_,_,args))=&s{
+                let mut b=input.clone();
+                if let Some(Statement::Assign(f,Rvalue::Binary(BinaryOp::Ge,Ty::Usize,i,n)))=b.next(){
+                    if let Some(cold)=self.panic_guard(&mut b,f){
+                        let mut arm=cold.clone();
+                        if let Some(Statement::Call(_,_,params))=arm.next(){
+                            let flag=Operand::Copy(f);let loc=Operand::Copy(*pos);
+                            if params.clone().any(|x|x==loc) && self.reads(*pos,1)
+                                && !args.clone().any(|x|x==flag) && f!=*pos && i!=loc && n!=loc
+                                && i!=flag && n!=flag && matches!(arm.next(),Some(Statement::Unreachable)) && arm.is_empty(){
+                                proven.retain(|&(x,y)|x!=flag && y!=flag);
+                                if !proven.contains(&(i,n)){
+                                    let mut error=mir::BodyBuf::new();error.push(&s);
+                                    for stmt in cold{error.push(&stmt);}
+                                    out.push(&Statement::Assign(f,Rvalue::Binary(BinaryOp::Ge,Ty::Usize,i,n)));
+                                    out.push(&Statement::Cond(flag,error.as_body(),Body::empty()));
+                                    proven.push((i,n));
+                                }
+                                count+=1;
+                                input=b;continue;
+                            }
+                        }
+                    }
+                }
+            }
+            out.push(&s);
+        }
+        if count>=1 {Some(out)}else{None}
+    }
+}
+
+// Nonnegative intervals [0,n] for singly defined locals. A loop-carried
+// value with multiple definitions, an unknown cast or a possible signed
+// overflow loses its bound. A tuple bound refers to its low product only.
+fn limit(t:&[Option<u64>],x:Operand)->Option<u64>{
+    match x{
+        Operand::Constant(_,n) if n<=2147483647=>Some(n),
+        Operand::Copy(i)=>t.get(i as usize).copied().flatten(),
+        _=>None
+    }
+}
+fn arithmetic(t:&[Option<u64>],op:BinaryOp,a:Operand,b:Operand)->Option<u64>{
+    let x=limit(t,a)?;let y=limit(t,b)?;
+    if x>2147483647 || y>2147483647{return None;}
+    let n=match op{
+        BinaryOp::Add(_)=>x.wrapping_add(y),
+        BinaryOp::Sub(_) if matches!(a,Operand::Constant(..)) && x>=y=>x,
+        BinaryOp::Mul(_)=>x.wrapping_mul(y),
+        _=>return None
+    };
+    if n<=2147483647 {Some(n)}else{None}
+}
+#[partial]
+fn infer(t:&[Option<u64>],r:Rvalue<'_>)->Option<u64>{
+    match r{
+        Rvalue::Operand(x)=>limit(t,x),
+        Rvalue::TruncatingCast(Ty::Int(IntTy::U8),Ty::Int(IntTy::I32),_)=>Some(255),
+        Rvalue::TruncatingCast(Ty::Int(IntTy::U16),Ty::Int(IntTy::I32),_)=>Some(65535),
+        Rvalue::TruncatingCast(Ty::Usize,Ty::Int(IntTy::I32),x)=>limit(t,x).filter(|&n|n<=2147483647),
+        Rvalue::TruncatingCast(Ty::Int(IntTy::U8),Ty::Usize|Ty::Int(IntTy::U32),_)=>Some(255),
+        Rvalue::Binary(BinaryOp::Add(_),Ty::Int(IntTy::U32),a,b)=>limit(t,a)?.checked_add(limit(t,b)?).filter(|&n|n<=0xffff_ffff),
+        Rvalue::TruncatingCast(Ty::Int(IntTy::U16),Ty::Usize,_)=>Some(65535),
+        Rvalue::Binary(BinaryOp::Add(_),Ty::Usize,a,b)=>limit(t,a)?.checked_add(limit(t,b)?),
+        Rvalue::Binary(BinaryOp::Div(Mode::Strict),Ty::Usize,a,b)=>{
+            let d=if let Operand::Constant(_,k)=b{k}else{1};
+            limit(t,a)?.checked_div(d)
+        }
+        Rvalue::Binary(BinaryOp::Rem(Mode::Strict),Ty::Usize,_,Operand::Constant(_,d))
+            if d>0 && d<=2147483648=>Some(d.wrapping_sub(1)),
+        Rvalue::Binary(op,Ty::Int(IntTy::I32),x,y)=>arithmetic(t,op,x,y),
+        Rvalue::Intrinsic(Intrinsic::Wide(WideOp::OverflowingMul,_),mut args)=>{
+            let a=args.next()?;let b=args.next()?;
+            limit(t,a)?.checked_mul(limit(t,b)?)
+        }
+        Rvalue::Extract(a,0,0)=>limit(t,a),
+        _=>None
+    }
+}
+#[partial]
+pub(super) fn limits(func:&Function<'_>,size:usize)->Vec<Option<u64>>{
+    if size==0{return Vec::new();}
+    let mut writes=vec![0u32;size];
+    let mut guarded=vec![0i64;size];
+    mark_sub(func.body.clone(),&mut guarded);
+    // Seed loop-carried integers only when *every* definition imposes
+    // a nonnegative bound, independently of previous iterations.
+    let mut seeds=vec![Some(0u64);size];
+    for x in seeds.iter_mut().take(func.parameters.len()){*x=None;}
+    for x in writes.iter_mut().take(func.parameters.len()){*x=1;}
+    for s in AllStatements::new(func.body.clone()){
+        match &s {
+            Statement::Loop(b)|Statement::Block(b)|Statement::WithStorage(_,_,b)=>mark_sub(b.clone(),&mut guarded),
+            Statement::Cond(_,a,b)=>{mark_sub(a.clone(),&mut guarded);mark_sub(b.clone(),&mut guarded);}
+            Statement::Assign(l,Rvalue::Binary(BinaryOp::Sub(Mode::Strict),Ty::Usize,_,_))=>guarded[*l as usize]-=1,
+            _=>{}
+        }
+        let bound=match &s{
+            Statement::Assign(_,Rvalue::Binary(BinaryOp::BitAnd,Ty::Int(IntTy::I32)|Ty::Usize,_,Operand::Constant(_,mask)))
+            |Statement::Assign(_,Rvalue::Operand(Operand::Constant(Ty::Int(IntTy::I32)|Ty::Usize,mask))) if *mask<=2147483647=>Some(*mask),
+            _=>None
+        };
+        let l=match s{
+            Statement::Assign(l,_)|Statement::Vector(l,_)|Statement::Bulk(l,..)|Statement::Call(l,..)
+            |Statement::ReadConstant(l,..)|Statement::WithStorage(l,..)=>l,
+            _=>continue
+        };
+        seeds[l as usize]=match (seeds[l as usize],bound){
+            (Some(x),Some(y))=>Some(x.max(y)),_=>None
+        };
+        writes[l as usize]=writes[l as usize].saturating_add(1);
+    }
+    let mut t=vec![None;size];
+    let mut left=writes.clone();let mut merged=vec![Some(0u64);size];
+    for (l,n) in writes.iter().enumerate(){if *n>0{t[l]=seeds[l];}}
+    for s in AllStatements::new(func.body.clone()){
+        match s{
+            Statement::Loop(inner)=>if let Some((l,n))=counter(inner,&t){
+                if writes[l as usize]==1{t[l as usize]=Some(n);}
+            }
+            Statement::Assign(l,r) if t[l as usize].is_none()=>{
+                let j=l as usize;
+                let bound=match r{
+                    Rvalue::Binary(BinaryOp::Sub(Mode::Strict),Ty::Usize,x,_) if guarded[j]==0=>limit(&t,x),
+                    _=>infer(&t,r)
+                };
+                merged[j]=match (merged[j],bound){(Some(a),Some(b))=>Some(a.max(b)),_=>None};
+                left[j]=left[j].saturating_sub(1);
+                if left[j]==0{t[j]=merged[j];}
+            }
+            _=>{}
+        }
+    }
+    t
+}
+
+// Attach the comparison's fact to the snapshot, never to the mutable IV.
+#[partial]
+fn counter(mut body:Body<'_>,t:&[Option<u64>])->Option<(Local,u64)>{
+    let Statement::Assign(f,Rvalue::Binary(BinaryOp::Lt,Ty::Usize,i,n))=body.next()? else{return None;};
+    let Statement::Cond(Operand::Copy(g),mut yes,mut no)=body.next()? else{return None;};
+    if f!=g || i==Operand::Copy(f) || !matches!(no.next(),Some(Statement::Exit(_))) || !no.is_empty(){return None;}
+    let first=if yes.is_empty(){body.next()?}else{yes.next()?};
+    let Statement::Assign(l,Rvalue::Operand(v))=first else{return None;};
+    if v!=i{return None;}
+    Some((l,limit(t,n)?.checked_sub(1)?))
+}
+
+// Common a checked product as a unit, after the earlier check has
+// succeeded. Never reuse the intermediate tuple or a memory operand.
+impl<'a,'b> FnCtx<'a,'b>{
+    #[partial]
+    pub(super) fn products(&self,body:&Body<'_>)->Option<mir::BodyBuf>{
+        let mut out=mir::BodyBuf::new();
+        let mut seen:Vec<(Ty,Operand,Operand,Local)>=Vec::new();
+        let mut changed=false;let mut seq=body.clone();
+        while let Some(s)=seq.next(){
+            match &s{
+                Statement::Assign(l,_)=>{
+                    let x=Operand::Copy(*l);
+                    seen.retain(|&(_,a,b,d)|a!=x && b!=x && d!=*l);
+                }
+                Statement::Cond(_,a,b) if b.is_empty() && matches!(a.clone().last(),
+                    Some(Statement::Abort(_)|Statement::Unreachable|Statement::Exit(_)))=>{}
+                Statement::Store(..)=>{}
+                _=>seen.clear()
+            }
+            if let Statement::Assign(pair,Rvalue::Intrinsic(Intrinsic::Wide(WideOp::OverflowingMul,t),args))=&s{
+                let mut args=args.clone();let x=args.next()?;let y=args.next()?;
+                let mut rest=seq.clone();
+                if let Some(Statement::Assign(f,Rvalue::Extract(Operand::Copy(p),0,1)))=rest.next(){
+                    if p==*pair && self.reads(p,2) && self.panic_guard(&mut rest,f).is_some(){
+                        if let Some(Statement::Assign(d,Rvalue::Extract(Operand::Copy(q),0,0)))=rest.next(){
+                            if p==q && ![p,f,d].iter().any(|&i|x==Operand::Copy(i)||y==Operand::Copy(i)){
+                                seen.retain(|&(_,a,b,l)|![f,d].iter().any(|&i|a==Operand::Copy(i)||b==Operand::Copy(i)||l==i));
+                                if let Some(&(_,_,_,val))=seen.iter().find(|&&(ty,a,b,_)|ty==*t && a==x && b==y){
+                                    out.push(&Statement::Assign(d,Rvalue::Operand(Operand::Copy(val))));
+                                    changed=true;
+                                }else{
+                                    out.push(&s);
+                                    while seq.byte_len()>rest.byte_len(){out.push(&seq.next()?);}
+                                    seen.push((*t,x,y,d));
+                                }
+                                seq=rest;continue;
+                            }
+                        }
+                    }
+                }
+            }
+            out.push(&s);
+        }
+        if changed{Some(out)}else{None}
+    }
+}
+
+impl<'a,'b> FnCtx<'a,'b>{
+    #[partial]
+    pub(super) fn constant_divisor(&mut self,pair:Local,op:BinaryOp,t:Ty,x:Operand,d:u64)->bool{
+        match Rvalue::Binary(op,t,x,Operand::Constant(t,d)){
+            // A positive constant divisor cannot trap. Round toward zero.
+            Rvalue::Binary(BinaryOp::Div(Mode::Strict),Ty::Int(IntTy::I32),x,Operand::Constant(_,d))
+                if d>1 && d<=2147483647=>{
+                self.load_word(x,X0);
+                let k=64u32.wrapping_sub(d.wrapping_sub(1).leading_zeros());
+                if d.is_power_of_two(){
+                    if matches!(limit(&self.limits,x),Some(n) if n<=2147483647){self.b.emit(lsr_imm(X9,X0,k));}
+                    else{
+                        self.b.emit(sxt(Width::B32,X0,X0));
+                        self.b.emit(asr_imm(X9,X0,63));
+                        self.b.emit(lsr_imm(X9,X9,64-k));
+                        self.b.emit(add_reg(X9,X0,X9));
+                        self.b.emit(asr_imm(X9,X9,k));
+                    }
+                }else{
+                    // Rounding up the reciprocal adds < 2^-k to the
+                    // quotient, strictly less than one residue unit 1/d.
+                    let shift=31+k;
+                    let m=(1u64<<shift)/d+1;
+                    self.b.emit(sxt(Width::B32,X0,X0));
+                    self.b.load_imm(X1,m);
+                    self.b.emit(mul(X9,X0,X1));
+                    self.b.emit(asr_imm(X9,X9,shift));
+                    self.b.emit(lsr_imm(X0,X0,63));
+                    self.b.emit(add_reg(X9,X9,X0));
+                }
+                self.store_word(pair,X9);true
+            }
+
+            Rvalue::Binary(op,Ty::Usize|Ty::Int(IntTy::U64|IntTy::U32),x,Operand::Constant(_,d))
+                if matches!(op,BinaryOp::Div(Mode::Strict)|BinaryOp::Rem(Mode::Strict)) && d>1 && d.is_power_of_two()=>{
+                self.load_word(x,X0);
+                let shift=d.trailing_zeros();
+                if matches!(op,BinaryOp::Div(_)){self.b.emit(lsr_imm(X9,X0,shift));}
+                else{self.b.emit(0xd340_0009|((shift-1)<<10));}
+                self.store_word(pair,X9);true
+            }
+            _=>false
+        }
+    }
+}
+
+// A checked unsigned difference is at most its minuend. Require the
+// guard and its consumer in the same block and a non-returning error.
+#[partial]
+fn mark_sub(mut seq:Body<'_>,hits:&mut [i64]){
+    while let Some(s)=seq.next(){
+        let Statement::Assign(f,Rvalue::Binary(BinaryOp::Lt,Ty::Usize,a,b))=s else{continue;};
+        if a==Operand::Copy(f) || b==Operand::Copy(f){continue;}
+        let mut rest=seq.clone();
+        let Some(Statement::Cond(Operand::Copy(k),mut error,no))=rest.next() else{continue;};
+        if k!=f || !no.is_empty() || !matches!(error.next(),Some(Statement::Call(..)))
+            || !matches!(error.next(),Some(Statement::Unreachable)) || !error.is_empty(){continue;}
+        if let Some(Statement::Assign(l,Rvalue::Binary(BinaryOp::Sub(Mode::Strict),Ty::Usize,x,y)))=rest.next(){
+            if x==a && y==b{hits[l as usize]+=1;}
+        }
+    }
+}

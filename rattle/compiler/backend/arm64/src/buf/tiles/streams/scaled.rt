@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Scalar reduction of sign/mantissa times an indexed FP32 scale.
+//! The scale table is an input. Exponent 31, subnormals and negative
+//! zero retain the software decoder's semantics, including operand order.
+use super::{CodeBuf,Prefix,Scan,ensure};
+use crate::arm64::*;
+
+impl<'a> Scan<'a> {
+    #[partial]
+    fn scaled_words(&mut self,end:usize)->Option<(Prefix,usize,usize)> {
+        let iv=self.stack(X0)?;
+        let at=self.loads.pop()?;self.writes.push((at,at+8));
+        let n=self.limit(X0)?;ensure(n>=8)?;
+        self.cond(Cond::Hs)?;self.take(iv|X9)?;
+        let i=self.dest()?;
+        self.seq(&[mov_reg(i,X9),add_imm(X0,X9,1),iv^0x0040_0000])?;
+        let group=self.stack(X0)?;
+        let d=self.code.get(self.pc+4)?&31;self.reg(d)?;
+        let shift=self.small_scale(X0,d)?;
+        self.seq(&[mvn_reg(X0,i),cmp_reg(d,X0)])?;self.cond(Cond::Hi)?;
+        let t=self.dest()?;
+        self.seq(&[add_reg(t,d,i),movz(X0,2,0),lsl_imm(X9,t,1),umulh(X10,X0,t),
+            cmp_imm(X10,0),cset(X2,Cond::Ne),mov_reg(d,X9),mov_reg(X0,X2)])?;
+        self.nz()?;
+        self.seq(&[mvn_reg(X0,d),mov_reg(t,X0)])?;
+        let bias=self.imm(X0)?;
+        self.take(cmp_reg(X0,t))?;self.cond(Cond::Hi)?;
+        self.seq(&[movz(X0,bias,0),add_reg(X0,X0,d)])?;
+        let q=self.dest()?;self.take(mov_reg(q,X0))?;
+        self.threshold(1)?;self.take(cmp_reg(X0,X1))?;self.cond(Cond::Hi)?;
+        self.take(add_imm(d,q,1))?;
+        let size=self.span(d)?;let bytes=self.stream_base_direct(d)?;
+        let hi=self.spill(X9,Width::B64)?;
+        self.seq(&[lsr_imm(X0,X9,2),ubfm64(d,X0,0,4)])?;
+        ensure(self.span(q)?==size)?;
+        self.seq(&[0x3860_6800|(q<<16)|(bytes<<5)|q,ldr_uoff(Width::B64,X0,SP,hi),
+            ubfm64(X0,X0,0,1),movz(X1,256,0),0x9b21_7c09,sxt(Width::B32,X10,X9),
+            cmp_reg(X9,X10),cset(X2,Cond::Ne)])?;
+        self.product_check()?;
+        self.take(0x0b09_0000|(q<<5))?;
+        let mant=self.spill(X0,Width::B32)?;
+        self.seq(&[0x6b00_001f|(q<<16),cset(X8,Cond::Lt),movz(X1,0,0),
+            ubfm64(X0,X9,31,31),cmp_reg(X8,X0)])?;
+        self.cond(Cond::Ne)?;
+        self.seq(&[ldr_uoff(Width::B32,q,SP,mant),cmp_imm(d,0)])?;
+        let denorm=self.cond(Cond::Eq)?;
+        self.seq(&[ldr_uoff(Width::B32,X0,SP,mant),0x1110_0000,mov_reg(q,X0),
+            ldr_uoff(Width::B32,X1,SP,mant),sxt(Width::B32,X0,X0),sxt(Width::B32,X1,X1),
+            cmp_reg(X0,X1),cset(X0,Cond::Lt),cmp_imm(X0,0)])?;
+        self.cond(Cond::Ne)?;self.take(ubfm64(q,q,0,31))?;
+        ensure(self.pc==denorm)?;
+        self.seq(&[ldr_uoff(Width::B64,X0,SP,hi),cmp_imm(X0,128)])?;
+        let positive=self.cond(Cond::Lo)?;
+        self.seq(&[movz(X0,0,0),0x4b00_0000|(q<<16)])?;
+        let neg=self.spill(X0,Width::B32)?;
+        self.seq(&[movz(X1,0,0),sxt(Width::B32,X0,X0),sxt(Width::B32,X1,X1),
+            cmp_reg(X0,X1),cset(X8,Cond::Gt),movz(X1,0,0),
+            sxt(Width::B32,X0,q),sxt(Width::B32,X1,X1),cmp_reg(X0,X1),cset(X0,Cond::Lt),cmp_reg(X8,X0)])?;
+        self.cond(Cond::Ne)?;
+        self.take(ldr_uoff(Width::B32,q,SP,neg))?;
+        ensure(self.pc==positive)?;
+        let count=self.span(i)?;
+        let lhs=self.stream_base(i,false)?;
+        let tmp=self.spill(X9,Width::B32)?;
+        self.seq(&[sxt(Width::B32,X0,q),scvtf(true,false,0,X0),
+            fmov_to_gpr(false,X0,0),mov_reg(i,X0)])?;
+        let length=self.span(d)?;
+        let table=self.stack(X10)?;
+        self.seq(&[0xb860_7800|(d<<16)|(X10<<5)|X9,ubfm64(X8,i,0,31),
+            fmov_from_gpr(false,0,X8),fmov_from_gpr(false,1,X9),fmul(false,0,0,1),
+            fmov_to_gpr(false,X0,0),mov_reg(t,X0),ldr_uoff(Width::B32,X0,SP,tmp),
+            fmov_from_gpr(false,0,X0),fmov_from_gpr(false,1,t),fmul(false,1,0,1),
+            fmov_to_gpr(false,X0,1),mov_reg(t,X0)])?;
+        let slot=(self.word()?>>10)&4095;
+        self.seq(&[ldr_uoff(Width::B32,X0,SP,slot),mov_reg(X8,X0),
+            fmov_from_gpr(false,0,X0),fadd(false,0,0,1),fmov_to_gpr(false,X0,0)])?;
+        ensure(self.spill(X0,Width::B32)?==slot && self.pc==end && self.disjoint())?;
+
+        let mut p=Prefix::new();
+        p.save(&[X0,X1,X2,X3,X4,X5,X9,X10,X11,X12]);
+        p.seq(&[iv,cmp_imm(X0,0)]);p.guard(Cond::Ne);
+        let m=n-1;
+        p.seq(&[count|X1,cmp_imm(X1,n)]);p.guard(Cond::Lo);
+        p.seq(&[length|X1,cmp_imm(X1,32)]);p.guard(Cond::Lo);
+        p.seq(&[group,lsr_imm(X9,X0,52-shift),cmp_imm(X9,0)]);p.guard(Cond::Ne);
+        p.seq(&[movz(X3,bias,0),add_reg(X3,X3,X0)|((shift+1)<<10),
+            movz(X4,2*m,0),add_reg(X3,X3,X4),size|X5,cmp_reg(X3,X5)]);p.guard(Cond::Hi);
+        p.separate(bytes,X3,X9);p.put(sub_reg(X0,X3,X4));
+        p.seq(&[lhs|X1,movz(X3,m*4,0)]);p.separate(X1,X3,X9);
+        p.seq(&[table|X2,movz(X3,128,0)]);p.separate(X2,X3,X9);
+        p.seq(&[ldr_uoff(Width::B32,X9,SP,slot),fmov_from_gpr(false,2,X9),
+            movz(X3,m,0),movz(X4,2048,0)]);
+        let body=p.words.len();
+        // The significand is at most 2047. CNEG is exact, and 2048 is
+        // an impossible negative result. Remember the last conditional spill.
+        p.seq(&[0x7840_2409,0xbc40_4420,ubfm64(X10,X9,10,14),0xbc6a_7841,
+            ubfm64(X11,X9,0,9),cmp_imm(X10,0),add_imm(X12,X11,1024),csel(X11,X11,X12,Cond::Eq),
+            0xf140_213f,0xda8b_356b,csel(X4,X11,X4,Cond::Hs),scvtf(true,false,3,X11),
+            fmul(false,3,3,1),fmul(false,0,0,3),fadd(false,2,2,0),subs_imm(X3,X3,1)]);
+        p.repeat(body,Cond::Ne);
+        p.seq(&[cmp_imm(X4,2048),b_cond(Cond::Eq,2),str_uoff(Width::B32,X4,SP,neg),
+            fmov_to_gpr(false,X0,2),str_uoff(Width::B32,X0,SP,slot),movz(X0,m,0),iv^0x0040_0000]);
+        p.finish();Some((p,denorm,positive))
+    }
+}
+
+impl CodeBuf {
+    #[partial]
+    pub(super) fn scaled_dot(&self,top:usize,end:usize)->Option<Prefix>{
+        ensure(end>=top+96 && end<=top+200 && !self.variable_sp &&
+            !self.fixups.iter().any(|f|f.word_idx.wrapping_add(1)>=top && f.word_idx<=end))?;
+        let mut s=Scan{code:&self.words,pc:top,frame:self.frame,used:0x1f3f,invariant:0,writes:Vec::new(),loads:Vec::new()};
+        let (p,small,pos)=s.scaled_words(end)?;
+        for q in &self.patches {
+            let Some(Some(d))=self.labels.get(q.label).copied() else{return None;};
+            if q.word_idx>=top && q.word_idx<end && d>=top && d<=end{
+                ensure((d==small && q.word_idx+12==small) || (d==pos && q.word_idx+17==pos))?;
+            }
+        }
+        Some(p)
+    }
+}

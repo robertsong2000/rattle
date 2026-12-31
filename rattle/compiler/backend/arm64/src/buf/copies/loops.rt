@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Allocate scratch registers across straight-line counted loops with
+//! side exits. Exit branches keep the original stack image and flags.
+use super::{BranchKind, CodeBuf};
+use super::trace::effects;
+use crate::arm64::*;
+
+fn take(free: &mut u32) -> u32 {
+    let r=free.trailing_zeros();
+    *free &= free.wrapping_sub(1);
+    r
+}
+
+impl CodeBuf {
+    #[partial]
+    pub fn counted_loops(&mut self) {
+        let n=self.words.len();
+        if n>7600 || self.relocatable || self.variable_sp || self.private_lanes.is_empty()
+            || self.patches.iter().any(|p|matches!(p.kind,BranchKind::Adr(_)))
+            || self.words.iter().any(|&w|w&0x7c00_0000==0x1400_0000
+                || w&0xff00_0000==0x5400_0000 || w&0x7c00_0000==0x3400_0000
+                || w&0x1f00_0000==0x1000_0000 || w&0x3b00_0000==0x1800_0000) {return;}
+        let live=self.trace_live();
+        let mut edge=vec![false;n];
+        for q in &self.patches {
+            if let Some(t)=edge.get_mut(q.word_idx) {*t=true;}
+        }
+        let mut entries=Vec::new();
+        let mut skip=vec![false;n];
+        let mut previous=0usize;
+        for (k,back) in self.patches.iter().enumerate() {
+            if !matches!(back.kind,BranchKind::B) {continue;}
+            let Some(Some(top))=self.labels.get(back.label).copied() else {continue;};
+            let end=back.word_idx;
+            if top<previous || end<=top.wrapping_add(6) || end>top.wrapping_add(240)
+                || entries.len()>=12 {continue;}
+            let Some(&cmp)=self.words.get(top) else {continue;};
+            let index=(cmp>>5)&31;
+            let limit=(cmp>>10)&4095;
+            if index>=FP || limit==0 || cmp!=cmp_imm(index,limit)
+                || !self.patches.iter().any(|q|q.word_idx==top.wrapping_add(1)
+                    && matches!(q.kind,BranchKind::Flags(2)|BranchKind::Cond(Cond::Hs)))
+                || self.patches.iter().any(|q|
+                    matches!(self.labels.get(q.label),Some(Some(t)) if *t>top && *t<=end)
+                    || q.word_idx>=top && q.word_idx<end &&
+                        (matches!(q.kind,BranchKind::B) || self.labels.get(q.label)==self.labels.get(back.label)))
+                || self.fixups.iter().any(|f|f.word_idx.wrapping_add(1)>=top && f.word_idx<=end) {continue;}
+            let mut free=0x3fffeu32 & !live.get(top).copied().unwrap_or(u32::MAX);
+            let mut reads=Vec::new();
+            let mut writes=Vec::new();
+            for pc in top..end {
+                if edge.get(pc).copied().unwrap_or(true) {continue;}
+                let Some(&w)=self.words.get(pc) else {return;};
+                let (r,d)=effects(w);
+                free &= !(r|d);
+                // Do not reason about aliases of paired frame accesses.
+                if w&0x3a00_0000==0x2800_0000 && (w>>5)&31>=FP {free=0;break;}
+                if let Some((depth,load,width))=crate::buf::promote::access(w,self.frame) {
+                    let lane=(depth.wrapping_add(7)>>3) as usize;
+                    if !self.private_lanes.get(lane).copied().unwrap_or(false) {continue;}
+                    // Unsupported accesses must block caching, including a
+                    // zero-register store which has no allocatable source.
+                    if width!=3 || depth&7!=0 || w&31>=FP {free=0;break;}
+                    if load {reads.push((pc,depth));} else {writes.push((pc,depth));}
+                }
+            }
+            if free==0 {continue;}
+            let mut init=Vec::new();
+            // Retain a stored induction variable on the fall-through path.
+            // Do not delete its store, including on the final iteration.
+            for &(at,depth) in &writes {
+                if free==0 || writes.iter().any(|&(pc,d)|d==depth && pc!=at)
+                    || reads.iter().filter(|&&(pc,d)|d==depth && pc>at).count()<2 {continue;}
+                let Some(&store)=self.words.get(at) else {return;};
+                let src=store&31;
+                let reg=take(&mut free);
+                init.push((at,mov_reg(reg,src)));
+                for &(pc,d) in &reads {
+                    if d!=depth || pc<=at {continue;}
+                    let Some(w)=self.words.get_mut(pc) else {return;};
+                    let dst=*w&31;
+                    *w=mov_reg(dst,reg);
+                    // The entry condition bounds the captured index. Neither
+                    // operand of this multiply exceeds sixteen bits.
+                    if at==top.wrapping_add(2) && src==index && dst==X0 {
+                        let j=pc.wrapping_add(1);
+                        let Some([imm,m,hi])=self.words.get(j..j.wrapping_add(3)) else {continue;};
+                        if *imm==movz(X1,(imm>>5)&65535,0) && *m==mul(X9,X0,X1) && *hi==umulh(X10,X0,X1)
+                            && j.wrapping_add(2)<end {
+                            if let Some(t)=self.words.get_mut(j.wrapping_add(2)) {*t=movz(X10,0,0);}
+                        }
+                    }
+                }
+            }
+            // The first copy on the unsigned fall-through edge is below
+            // a 12-bit bound. Multiplying it by a 16-bit MOVZ literal
+            // cannot set the high half. Retain the check for all other
+            // definitions and all other entrances.
+            let first=top.wrapping_add(2);
+            if let Some(&capture)=self.words.get(first) {
+                let saved=capture&31;
+                if saved<FP && saved!=X1 && saved!=X9 && capture==mov_reg(saved,index) {
+                    for j in first.wrapping_add(1)..end {
+                        if edge.get(j).copied().unwrap_or(true) {continue;}
+                        let Some(&word)=self.words.get(j) else {return;};
+                        let (read,write)=effects(word);
+                        if read==u32::MAX || write&(1u32<<saved)!=0 {break;}
+                        let finish=j.wrapping_add(8);
+                        if finish>end {break;}
+                        let Some(&[imm,low,high,check,flag,put,test,_])=self.words.get(j..finish) else {break;};
+                        let result=put&31;
+                        if imm!=movz(X1,(imm>>5)&65535,0) || low!=mul(X9,saved,X1)
+                            || high!=umulh(X10,saved,X1) || check!=cmp_imm(X10,0)
+                            || flag!=cset(X2,Cond::Ne) || result==X2 || put!=mov_reg(result,X9)
+                            || test!=mov_reg(X0,X2) || !self.patches.iter().any(|q|
+                                q.word_idx==finish.wrapping_sub(1) && matches!(q.kind,BranchKind::Test(true)|BranchKind::Cbnz(X0))) {continue;}
+                        if let Some(t)=self.words.get_mut(j.wrapping_add(2)) {*t=movz(X10,0,0);}
+                        // Preserve NZCV and every live GPR on the surviving edge.
+                        let needed=live.get(finish).copied().unwrap_or(u32::MAX);
+                        for (off,reg) in [(4usize,X2),(6,X0)] {
+                            if let Some(t)=self.words.get_mut(j.wrapping_add(off)){*t=movz(reg,0,0);}
+                            if needed&(1u32<<reg)==0 {
+                                if let Some(t)=skip.get_mut(j.wrapping_add(off)){*t=true;}
+                            }
+                        }
+                        if let Some(t)=skip.get_mut(finish.wrapping_sub(1)){*t=true;}
+                        // A second checked addition of a small literal is
+                        // bounded by (4095 * 65535 + 65535). Its flags must
+                        // die at the next compare before any other use.
+                        let after=finish.wrapping_add(6);
+                        if after>=end || j==0 {break;}
+                        let Some(&bias)=self.words.get(j.wrapping_sub(1)) else {break;};
+                        let c=bias&31;
+                        if c>=FP || matches!(c,X0|X1|X2|X9|X10) || c==result || c==saved
+                            || result>=FP || matches!(result,X0|X1|X9|X10)
+                            || bias!=movz(c,(bias>>5)&65535,0) {break;}
+                        let Some(&[inv,cmp2,_,add,inv2,cmp3])=self.words.get(finish..after) else {break;};
+                        if inv!=mvn_reg(X0,result) || cmp2!=cmp_reg(c,X0)
+                            || add!=add_reg(result,c,result) || inv2!=mvn_reg(X0,(inv2>>16)&31)
+                            || (inv2>>16)&31==X0 || cmp3&0xffe0_fc1f!=cmp_reg(0,0)
+                            || !self.patches.iter().any(|q| q.word_idx==finish.wrapping_add(2)
+                                && matches!(q.kind,BranchKind::Cond(Cond::Hi)|BranchKind::Flags(8))) {break;}
+                        for off in [0usize,1,2] {
+                            if let Some(t)=skip.get_mut(finish.wrapping_add(off)){*t=true;}
+                        }
+                        if let Some(t)=skip.get_mut(j.wrapping_add(3)){*t=true;}
+                        let remain=live.get(finish.wrapping_add(4)).copied().unwrap_or(u32::MAX);
+                        if remain&(1u32<<X10)==0 && result!=X10 {
+                            if let Some(t)=skip.get_mut(j.wrapping_add(2)){*t=true;}
+                        }
+                        if remain&(1u32<<X9)==0 {
+                            // MADD reads the original index even when its
+                            // destination aliases that index.
+                            let fused=0x9b00_0000|(X1<<16)|(c<<10)|(saved<<5)|result;
+                            if let Some(t)=self.words.get_mut(j.wrapping_add(1)){*t=fused;}
+                            if let Some(t)=skip.get_mut(j.wrapping_add(5)){*t=true;}
+                            if let Some(t)=skip.get_mut(finish.wrapping_add(3)){*t=true;}
+                        }
+                        break;
+                    }
+                }
+            }
+            let mut pre=Vec::new();
+            for &(pc,d) in &reads {
+                if free.count_ones()<2 || writes.iter().any(|&(_,depth)|depth==d) {continue;}
+                let j=pc.wrapping_add(4);
+                if j>end {continue;}
+                let Some(&[load,imm,mul_lo,mul_hi])=self.words.get(pc..j) else {continue;};
+                if load&31!=X0 || imm!=movz(X1,(imm>>5)&65535,0)
+                    || mul_lo!=mul(X9,X0,X1) || mul_hi!=umulh(X10,X0,X1) {continue;}
+                // Hoist only non-trapping operations on a private unchanged
+                // frame slot. Preserve both halves for the overflow check.
+                let lo=take(&mut free);
+                let hi=take(&mut free);
+                let mut scratch=0x3ffffu32 & !live.get(top).copied().unwrap_or(u32::MAX)
+                    & !(1u32<<lo | 1u32<<hi);
+                if scratch==0 {break;}
+                let factor=take(&mut scratch);
+                pre.push((load&!31)|lo);
+                pre.push((imm&!31)|factor);
+                pre.push(umulh(hi,lo,factor));
+                pre.push(mul(lo,lo,factor));
+                if live.get(j).copied().unwrap_or(u32::MAX)&1==0 {
+                    if let Some(t)=skip.get_mut(pc) {*t=true;}
+                }
+                if live.get(j).copied().unwrap_or(u32::MAX)&2==0 {
+                    if let Some(t)=skip.get_mut(pc.wrapping_add(1)) {*t=true;}
+                }
+                if let Some(t)=self.words.get_mut(pc.wrapping_add(2)){*t=mov_reg(X9,lo);}
+                if let Some(t)=self.words.get_mut(pc.wrapping_add(3)){*t=mov_reg(X10,hi);}
+                break;
+            }
+            if !init.is_empty() || !pre.is_empty() || (top..end).any(|j|skip.get(j).copied().unwrap_or(false)) {
+                entries.push((k,top,pre,init));
+                previous=end.wrapping_add(1);
+            }
+        }
+        if entries.is_empty() {return;}
+        let mut now=Vec::new();
+        let mut out=Vec::new();
+        for (pc,&word) in self.words.iter().enumerate() {
+            now.push(out.len());
+            for (k,top,pre,_) in &entries {
+                if pc!=*top {continue;}
+                for &w in pre {out.push(w);}
+                if let Some(p)=self.patches.get_mut(*k) {
+                    p.label=self.labels.len();
+                    self.labels.push(None);
+                }
+            }
+            if !skip.get(pc).copied().unwrap_or(false) {out.push(word);}
+            for (_,_,_,init) in &entries {
+                for &(at,w) in init {if pc==at {out.push(w);}}
+            }
+        }
+        now.push(out.len());
+        let mut removed=Vec::new();
+        for (i,p) in self.patches.iter().enumerate() {
+            if skip.get(p.word_idx).copied().unwrap_or(false) {removed.push(i);}
+        }
+        self.reindex(&now);
+        for (k,top,pre,_) in entries {
+            if let (Some(p),Some(&start))=(self.patches.get(k),now.get(top)) {
+                if let Some(t)=self.labels.get_mut(p.label){*t=Some(start.wrapping_add(pre.len()));}
+            }
+        }
+        let mut retained=Vec::new();
+        for (i,&p) in self.patches.iter().enumerate() {
+            if !removed.contains(&i) {retained.push(p);}
+        }
+        self.patches=retained;
+        self.words=out;
+    }
+}

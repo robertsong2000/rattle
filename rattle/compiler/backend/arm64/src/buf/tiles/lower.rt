@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Row versioning. X0/X1 are source and destination, X2 addresses
+//! the second operand. V0..7 and V16..27 are emitter scratch registers.
+use super::Tile;
+use crate::arm64::*;
+
+fn branch(out:&mut Vec<u32>,bad:&mut Vec<(usize,Cond)>,c:Cond) {
+    bad.push((out.len(),c));out.push(NOP);
+}
+fn constant(out:&mut Vec<u32>,r:u32,k:u32) {
+    out.push(movz(r,k&65535,0));
+    if k>65535 {out.push(movk(r,k>>16,1));}
+}
+fn back(out:&mut Vec<u32>,pc:usize,c:Cond) {
+    out.push(b_cond(c,(pc as i64).wrapping_sub(out.len() as i64)));
+}
+fn wide_mac(out:&mut Vec<u32>,unsigned:bool,full:bool) {
+    let sign=if unsigned {0x2000_0000}else{0};
+    out.push(0x0f08_a422|sign); // [SU]XTL V2.8H,V1.8B
+    if full {out.push(0x4f08_a423|sign);}
+    out.push(0x0e60_8044); // SMLAL V4.4S,V2.4H,V0.4H
+    if full {
+        out.push(0x4e60_8045);out.push(0x0e60_8066);out.push(0x4e60_8067);
+    }
+}
+
+impl Tile {
+    #[partial]
+    fn check_row(self,out:&mut Vec<u32>,bad:&mut Vec<(usize,Cond)>) {
+        // With row < 65536 and 16-bit strides, even a scaled byte offset
+        // fits comfortably in 64 bits. Every checked scalar add/mul is safe.
+        out.push(self.row|X4);
+        out.push(lsr_imm(X5,X4,16));out.push(cmp_imm(X5,0));branch(out,bad,Cond::Ne);
+        if self.float {
+            out.push(0xd53b_4405); // MRS X5,FPCR. Avoid reordered FP traps.
+            out.push(cmp_imm(X5,0));branch(out,bad,Cond::Ne);
+        }
+        constant(out,X9,self.stride);out.push(mul(X9,X4,X9));
+        constant(out,X10,self.offset);
+        constant(out,X11,self.out_stride);out.push(mul(X11,X4,X11));
+        let extra=if self.stencil {
+            self.rows.wrapping_sub(1).wrapping_mul(self.stride)
+                .wrapping_add(self.width).wrapping_add(self.depth).wrapping_sub(1)
+        } else {self.depth};
+        let right=if self.stencil {
+            self.rows.wrapping_sub(1).wrapping_mul(self.pitch).wrapping_add(self.depth)
+        } else {self.depth.wrapping_sub(1).wrapping_mul(self.pitch).wrapping_add(self.width)};
+        constant(out,X12,extra);out.push(add_reg(X12,X9,X12));
+        constant(out,X5,right);out.push(add_reg(X5,X10,X5));
+        out.push(cmp_reg(X12,X5));out.push(csel(X12,X12,X5,Cond::Hs));
+        out.push(cmp_reg(X12,X2));branch(out,bad,Cond::Hi);
+        out.push(add_imm(X16,X11,self.width));
+        out.push(cmp_reg(X16,X3));branch(out,bad,Cond::Hi);
+        if self.float {
+            for r in [X9,X10,X12] {out.push(lsl_imm(r,r,2));}
+        }
+        out.push(lsl_imm(X11,X11,2));out.push(lsl_imm(X16,X16,2));
+    }
+    #[partial]
+    fn emit_columns(self,out:&mut Vec<u32>,blocks:u32) {
+        // Pack up to 16 invariant signed coefficients once per validated row.
+        let packed=self.stencil && self.rows.wrapping_mul(self.depth)<=16;
+        if packed {
+            for y in 0..self.rows {
+                for x in 0..self.depth {
+                    let lane=y.wrapping_mul(self.depth).wrapping_add(x);
+                    let weight=y.wrapping_mul(self.pitch).wrapping_add(x);
+                    out.push(0x39c0_0045|(weight<<10)); // LDRSB W5,[X2,#weight]
+                    out.push(0x4e02_1ca0|((lane&7)<<18)|(lane>>3)); // INS Vd.H[lane],W5
+                }
+            }
+        }
+        let top=out.len();
+        out.push(mov_reg(X9,X0));out.push(mov_reg(X10,X2));
+        for i in 0..blocks {out.push(0x4f00_0404|i);}
+        if self.stencil {
+            // Small rectangular u8 x i8 filters. Fully unroll taps and
+            // advance along output columns in vectors of sixteen pixels.
+            for y in 0..self.rows {
+                for x in 0..self.depth {
+                    let weight=y.wrapping_mul(self.pitch).wrapping_add(x);
+                    if packed {
+                        let lane=y.wrapping_mul(self.depth).wrapping_add(x);
+                        let bits=((lane&3)<<20)|((lane&4)<<9)|((lane>>3)<<16);
+                        out.push(0x3cc0_013c|(x<<12)); // LDUR Q28,[X9,#x]
+                        out.push(0x2f08_a782);out.push(0x6f08_a783); // UXTL, UXTL2
+                        for op in [0x0f40_2044,0x4f40_2045,0x0f40_2066,0x4f40_2067] {
+                            out.push(op|bits); // SMLAL and SMLAL2 by element
+                        }
+                        continue;
+                    }
+                    out.push(0x39c0_0145|(weight<<10)); // LDRSB W5,[X10,#weight]
+                    out.push(0x3cc0_0121|(x<<12)); // LDUR Q1,[X9,#x]
+                    out.push(0x4e02_0ca0); // DUP V0.8H,W5
+                    wide_mac(out,true,true);
+                }
+                out.push(add_imm(X9,X9,self.stride));
+            }
+            out.push(add_imm(X0,X0,16));
+        } else {
+            out.push(movz(X11,self.depth,0));
+            let inner=out.len();
+            if self.float {
+                out.push(0x4ddf_c920); // LD1R V0.4S,[X9],#4
+                for i in 0..blocks {
+                    out.push(0x3dc0_0141|(i<<10));
+                    // Keep the original operand order and two roundings.
+                    out.push(0x6e21_dc01); // FMUL V1.4S,V0.4S,V1.4S
+                    out.push(0x4e21_d484|(i<<5)|i); // FADD Vd.4S,Vd.4S,V1.4S
+                }
+            } else {
+                out.push(0x38c0_1525); // LDRSB W5,[X9],#1
+                out.push(if blocks==4 {0x3dc0_0141} else {0xbd40_0141});
+                out.push(0x4e02_0ca0);
+                wide_mac(out,false,blocks==4);
+            }
+            let scale=if self.float {4u32}else{1};
+            out.push(add_imm(X10,X10,self.pitch.wrapping_mul(scale)));
+            out.push(subs_imm(X11,X11,1));back(out,inner,Cond::Ne);
+            out.push(add_imm(X2,X2,blocks.wrapping_mul(4).wrapping_mul(scale)));
+        }
+        for i in 0..blocks {out.push(0x3c81_0424|i);} // STR Qd,[X1],#16
+        let step=blocks.wrapping_mul(4);
+        out.push(add_imm(self.index,self.index,step));
+        out.push(cmp_imm(self.index,self.width.wrapping_sub(step)));
+        back(out,top,Cond::Lo);
+        // An overlapping last block writes identical independent outputs.
+        // The checked source never aliases the destination. Leave exactly
+        // one original iteration to restore compiler temporaries.
+        let tail=self.width.wrapping_sub(1)%step;
+        if self.stencil && tail!=0 {
+            let rewind=step.wrapping_sub(tail);
+            out.push(cmp_imm(self.index,self.width.wrapping_sub(1)));
+            out.push(b_cond(Cond::Eq,5));
+            out.push(sub_imm(X0,X0,rewind));
+            out.push(sub_imm(X1,X1,rewind.wrapping_mul(4)));
+            out.push(sub_imm(self.index,self.index,rewind));
+            out.push(b_rel((top as i64).wrapping_sub(out.len() as i64)));
+        }
+    }
+    #[partial]
+    pub(super) fn emit(self,out:&mut Vec<u32>) {
+        let mut bad=Vec::new();
+        let save=[X0,X1,X2,X3,X4,X5,X9,X10,X11,X12,X16,X17];
+        for (i,&r) in save.iter().enumerate() {
+            out.push(fmov_from_gpr(true,16u32.wrapping_add(i as u32),r));
+        }
+        out.push(self.src|X0);out.push(self.dst|X1);
+        out.push(self.bound|X2);out.push(self.capacity|X3);
+        if self.channels {
+            out.push(cmp_imm(X3,16));branch(out,&mut bad,Cond::Ls);
+            out.push(lsr_imm(X5,X3,32));out.push(cmp_imm(X5,0));branch(out,&mut bad,Cond::Ne);
+            out.push(movz(X12,3,0));out.push(mul(X12,X3,X12));
+            out.push(cmp_reg(X12,X2));branch(out,&mut bad,Cond::Hi);
+            out.push(mov_reg(X16,X3));
+        } else {self.check_row(out,&mut bad);}
+        // Conservative ranges [input,input+max), [out,out+max). Both must
+        // avoid [SP,FP) and not overlap. Reject tagged or wrapping pointers.
+        for (base,size) in [(X0,X12),(X1,X16)] {
+            out.push(lsr_imm(X5,base,56));out.push(cmp_imm(X5,0));branch(out,&mut bad,Cond::Ne);
+            out.push(adds_reg(size,base,size));branch(out,&mut bad,Cond::Hs);
+            out.push(cmp_reg(base,FP));out.push(b_cond(Cond::Hs,3));
+            out.push(0xeb20_63ff|(size<<16));branch(out,&mut bad,Cond::Lo);
+        }
+        out.push(cmp_reg(X12,X1));out.push(b_cond(Cond::Ls,3));
+        out.push(cmp_reg(X16,X0));branch(out,&mut bad,Cond::Hi);
+        if self.channels {
+            for (i,&w) in self.weights.iter().enumerate() {
+                out.push(movz(X5,w,0));out.push(0x4e01_0ca0|3u32.wrapping_add(i as u32));
+            }
+            let start=out.len();
+            out.push(0x4cdf_4000); // LD3 V0.16B,V1.16B,V2.16B,[X0],#48
+            for w in [0x2e23_c006,0x6e23_c007,0x2e24_8026,0x6e24_8027,
+                0x2e25_8046,0x6e25_8047,0x0f08_8cc6,0x4f08_8ce6,0x3c81_0426] {out.push(w);}
+            out.push(add_imm(self.index,self.index,16));out.push(sub_reg(X5,X3,self.index));
+            out.push(cmp_imm(X5,16));back(out,start,Cond::Hi);
+        } else {
+            out.push(add_reg(X2,X0,X10));out.push(add_reg(X0,X0,X9));out.push(add_reg(X1,X1,X11));
+            self.emit_columns(out,4);
+            // A scalar tail always runs, recreating all scratch values and
+            // panic locations. Only emit a four-column cleanup when needed.
+            if !self.stencil && self.width.wrapping_sub(1)%16>=4 {self.emit_columns(out,1);}
+        }
+        for (pc,c) in bad {
+            let delta=out.len().wrapping_sub(pc);
+            if let Some(w)=out.get_mut(pc) {*w=b_cond(c,delta as i64);}
+        }
+        for (i,&r) in save.iter().enumerate() {
+            out.push(fmov_to_gpr(true,r,16u32.wrapping_add(i as u32)));
+        }
+    }
+}

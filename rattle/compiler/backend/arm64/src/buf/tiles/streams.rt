@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Guarded fast paths for checked straight-line loops. Use a scalar tail
+//! or explicitly restore spills, source locations and live-out values.
+//! Match the emitted control flow rather than names, addresses or data.
+use super::{CodeBuf,BranchKind,Scan,SCRATCH,ensure};
+use super::super::FixupKind;
+use crate::arm64::*;
+mod complex;
+mod affine;
+mod pack;
+mod nibbles;
+mod scaled;
+mod unpack;
+mod stage;
+mod sample;
+mod text;
+mod search;
+mod partition;
+mod literal;
+mod reverse;
+mod dot;
+mod pcm;
+mod tokens;
+mod axpy;
+mod filter;
+
+#[derive(Drop)]
+struct Prefix {
+    words:Vec<u32>, exits:Vec<(usize,Cond)>, saved:Vec<u32>, bypass:Option<(usize,u32)>,
+}
+
+impl Prefix {
+    fn new()->Self {Self{words:Vec::new(),exits:Vec::new(),saved:Vec::new(),bypass:None}}
+    fn put(&mut self,w:u32) {self.words.push(w);}
+    #[partial]
+    fn seq(&mut self,ops:&[u32]) {for &w in ops {self.put(w);}}
+    // A bypass taken before the first save must skip the restores too.
+    fn bypass(&mut self,op:u32) {self.bypass=Some((self.words.len(),op));self.put(NOP);}
+    fn guard(&mut self,c:Cond) {self.exits.push((self.words.len(),c));self.put(NOP);}
+    fn repeat(&mut self,top:usize,c:Cond) {
+        self.put(b_cond(c,(top as i64).wrapping_sub(self.words.len() as i64)));
+    }
+    #[partial]
+    fn save(&mut self,regs:&[u32]) {
+        for &r in regs {
+            self.put(fmov_from_gpr(true,16u32.wrapping_add(self.saved.len() as u32),r));
+            self.saved.push(r);
+        }
+    }
+    #[partial]
+    fn finish(&mut self) {
+        for &(pc,c) in &self.exits {
+            let delta=self.words.len().wrapping_sub(pc);
+            if let Some(w)=self.words.get_mut(pc) {*w=b_cond(c,delta as i64);}
+        }
+        for (i,&r) in self.saved.iter().enumerate() {
+            self.words.push(fmov_to_gpr(true,r,16u32.wrapping_add(i as u32)));
+        }
+        if let Some((pc,op))=self.bypass {
+            let delta=self.words.len().wrapping_sub(pc);
+            if let Some(w)=self.words.get_mut(pc) {*w=op|((delta as u32)<<5);}
+        }
+    }
+    // End is an exclusive byte offset. Do not skip frame stores when
+    // either slice can alias a compiler temporary. Exclude tagged pointers.
+    fn separate(&mut self,base:u32,end:u32,tmp:u32) {
+        self.seq(&[lsr_imm(tmp,base,56),cmp_imm(tmp,0)]);self.guard(Cond::Ne);
+        self.put(adds_reg(end,base,end));self.guard(Cond::Hs);
+        self.seq(&[cmp_reg(base,FP),b_cond(Cond::Hs,3),0xeb20_63ff|(end<<16)]);
+        self.guard(Cond::Lo);
+    }
+}
+
+impl<'a> Scan<'a> {
+    fn next_index(&mut self,d:u32,a:u32)->Option<()> {
+        self.seq(&[mov_reg(X0,a),0xb27f_7be1,movk(X1,65535,2),movk(X1,65535,3),cmp_reg(X0,X1)])?;
+        self.cond(Cond::Hi)?;self.take(add_imm(d,a,1))
+    }
+    fn divide(&mut self)->Option<usize> {
+        self.take(cbnz(X1,2))?;
+        let pc=self.pc;
+        // The only skipped relocation is the branch on division by zero.
+        // A nonzero divisor is established before entering the fast path.
+        self.take(0)?;
+        self.take(udiv(X0,X0,X1))?;
+        Some(pc)
+    }
+    fn reg_at(&mut self,k:usize,shift:u32)->Option<u32> {
+        let r=(self.code.get(self.pc.wrapping_add(k))?>>shift)&31;
+        self.reg(r)
+    }
+    fn const32(&mut self,d:u32)->Option<u32> {
+        let w=self.word()?;
+        if w&0xffe0_001f==movz(d,0,1) {
+            self.read()?;return Some(((w>>5)&65535)<<16);
+        }
+        self.offset(d)
+    }
+}
+
+impl CodeBuf {
+    #[partial]
+    pub(super) fn lower_streams(&mut self)->bool {
+        let mut list=Vec::new();
+        let live=if self.words.iter().any(|&w|w==cbz(X12,14)) {self.trace_live()}else{Vec::new()};
+        for p in &self.patches {
+            let scan=matches!(p.kind,BranchKind::Cond(_) | BranchKind::Flags(_));
+            if !scan && !matches!(p.kind,BranchKind::B) {continue;}
+            let Some(Some(&first))=self.labels.get(p.label).map(|v|v.as_ref()) else {continue;};
+            if p.word_idx<=first || first<1 {continue;}
+            let mut s=Scan{code:&self.words,pc:first,frame:self.frame,used:SCRATCH,
+                invariant:0,writes:Vec::new(),loads:Vec::new()};
+            let mut out=Prefix::new();
+            let Some(&head)=self.words.get(first) else {continue;};
+            if scan && head&0xffc0_001f==movz(X1,0,0) {
+                if s.reverse_pairs(&mut out,p.word_idx).is_some() && s.disjoint()
+                    && !self.fixups.iter().any(|f|f.word_idx.wrapping_add(1)>=first && f.word_idx<s.pc)
+                    && !list.iter().any(|&(a,b,_)|first<=b && a<s.pc) {
+                    out.finish();list.push((first,s.pc.wrapping_sub(1),out));
+                }
+                continue;
+            }
+            if scan {
+                if self.words.get(p.word_idx).copied().unwrap_or(0)&0xff00_001f!=b_cond(Cond::Ne,0) {continue;}
+                let Some(next)=s.search(&mut out) else {continue;};
+                if s.pc!=p.word_idx || !s.disjoint() ||
+                    self.patches.iter().any(|q| {
+                        let t=self.labels.get(q.label).copied().flatten().unwrap_or(0);
+                        first<t && t<=s.pc && !(t==next && q.word_idx.wrapping_add(1)<next && q.word_idx>first && q.word_idx==first.wrapping_add(14))
+                    }) || self.fixups.iter().any(|f|f.word_idx.wrapping_add(1)>=first && f.word_idx<=s.pc)
+                    || list.iter().any(|&(a,b,_)|first<=b && a<=s.pc) {continue;}
+                out.finish();list.push((s.pc,s.pc,out));continue;
+            }
+            if head==cbz(X12,14) && first>=25 {
+                let at=first.wrapping_sub(25);
+                let mut lit=Scan{code:&self.words,pc:at,frame:self.frame,used:SCRATCH,
+                    invariant:0,writes:Vec::new(),loads:Vec::new()};
+                let mut block=Prefix::new();
+                if let Some((begin,cold))=lit.literal(&mut block,&live) {
+                    if lit.disjoint() && first.wrapping_add(8)==p.word_idx
+                    && !self.fixups.iter().any(|f|f.word_idx.wrapping_add(1)>=begin && (f.word_idx<cold || f.word_idx.wrapping_add(3)>=lit.pc) && f.word_idx<lit.pc)
+                    && !list.iter().any(|&(a,b,_)|begin<=b && a<=lit.pc) {
+                        block.finish();list.push((begin,lit.pc,block));continue;
+                    }
+                }
+            }
+            let partition=head&0xffe0_fc1f==cmp_reg(0,0);
+            let mut stage=Prefix::new();
+            let plan=if partition {
+                s.partition(&mut out)
+            } else if head&0xffc0_001f==cmp_imm(0,0) {
+                s.sample(&mut out)
+            } else if head&0xffc0_03ff==ldr_uoff(Width::B64,X1,SP,0) {
+                s.complex(&mut out,&mut stage)
+            } else {s.text(&mut out)};
+            let Some(skip)=plan else {continue;};
+            if s.pc!=p.word_idx || !s.disjoint() || out.words.is_empty()
+                || list.iter().any(|&(a,b,_)|first<=b && a<=s.pc) {continue;}
+            if self.fixups.iter().any(|f|f.word_idx.wrapping_add(1)>=first && f.word_idx<=s.pc &&
+                !(partition && matches!(f.kind,FixupKind::Branch{link:true}) && f.word_idx>first
+                   && self.words.get(f.word_idx).copied()==Some(0)) &&
+                !(f.word_idx==skip && matches!(f.kind,FixupKind::Branch{link:false}))) {continue;}
+            out.finish();
+            if !stage.words.is_empty() && first>=6 {
+                let at=first.wrapping_sub(6);
+                let end=s.pc.wrapping_add(5);
+                if !list.iter().any(|&(a,b,_)|at<=b && a<=end) &&
+                   !self.fixups.iter().any(|f|f.word_idx.wrapping_add(1)>=at && f.word_idx<=end && f.word_idx!=skip) {
+                    stage.finish();
+                    list.push((at,first.wrapping_sub(1),stage));
+                }
+            }
+            list.push((first,s.pc,out));
+        }
+        if list.is_empty(){return false;}
+        let mut now=Vec::new();let mut words=Vec::new();
+        for (i,&op) in self.words.iter().enumerate() {
+            for (at,_,prefix) in &list {
+                if i!=*at {continue;}
+                words.extend_from_slice(&prefix.words);
+                let pad=16usize.wrapping_sub(prefix.words.len()%16)%16;
+                if pad>1 {words.push(b_rel(pad as i64));}
+                for _ in 0..(if pad>1 {pad.wrapping_sub(1)} else {pad}) {words.push(NOP);}
+            }
+            now.push(words.len());words.push(op);
+        }
+        if words.len()>8100 {return false;}
+        self.versions+=list.len();now.push(words.len());self.reindex(&now);self.words=words;true
+    }
+}
+
+mod recurrence;
+mod reduce;
+mod fields;
+mod adjacent;
+mod minimum;

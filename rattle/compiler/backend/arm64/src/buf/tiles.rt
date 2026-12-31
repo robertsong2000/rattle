@@ -1,0 +1,342 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Version checked column loops. Match the emitted instructions before linking,
+//! including loop-carried registers, all spills, guards and branch destinations.
+//! Insert only on the fallthrough from a zero induction-variable initializer.
+//! Original labels still point to scalar code, including the loop backedge.
+use super::{BranchKind,CodeBuf};
+use crate::arm64::*;
+mod lower;
+mod channels;
+mod streams;
+
+#[derive(Clone,Copy)]
+struct Tile {
+    index:u32, width:u32, depth:u32, rows:u32, stride:u32, pitch:u32,
+    offset:u32, out_stride:u32, float:bool, stencil:bool,
+    // An input is a checked 64-bit load or MOV with Rd cleared.
+    src:u32, dst:u32, bound:u32, capacity:u32, row:u32,
+    channels:bool, weights:[u32;3],
+}
+
+#[derive(Drop)]
+struct Scan<'a> {
+    code:&'a [u32], pc:usize, frame:u64, used:u32, invariant:u32,
+    writes:Vec<(u64,u64)>, loads:Vec<u64>,
+}
+fn ensure(ok:bool)->Option<()> { if ok {Some(())} else {None} }
+const SCRATCH:u32=0x31f3f; // x0..5,9..12,16..17
+
+impl<'a> Scan<'a> {
+    fn word(&self)->Option<u32> { self.code.get(self.pc).copied() }
+    fn read(&mut self)->Option<u32> {
+        let w=self.word()?; self.pc=self.pc.wrapping_add(1); Some(w)
+    }
+    fn take(&mut self,w:u32)->Option<()> {ensure(self.read()?==w)}
+    #[partial]
+    fn seq(&mut self,a:&[u32])->Option<()> {
+        for &w in a {self.take(w)?;} Some(())
+    }
+    fn reg(&mut self,r:u32)->Option<u32> {
+        ensure(r<FP && ((self.used|self.invariant)>>r)&1==0)?;
+        self.used|=1u32<<r;
+        Some(r)
+    }
+    fn dest(&mut self)->Option<u32> {let d=self.word()?&31; self.reg(d)}
+    fn stable(&mut self,r:u32)->Option<u32> {
+        ensure(r<FP && (self.used>>r)&1==0)?;
+        self.invariant|=1u32<<r;
+        Some(mov_reg(0,r))
+    }
+    fn imm(&mut self,r:u32)->Option<u32> {
+        let w=self.read()?;let n=(w>>5)&65535;
+        ensure(w==movz(r,n,0))?;Some(n)
+    }
+    fn limit(&mut self,r:u32)->Option<u32> {
+        let w=self.read()?;let n=(w>>10)&4095;
+        ensure(n>0 && w==cmp_imm(r,n))?;Some(n)
+    }
+    fn cond(&mut self,c:Cond)->Option<usize> {
+        let pc=self.pc;let w=self.read()?;
+        ensure(w&0xff00_001f==b_cond(c,0))?;
+        let raw=((w>>5)&0x7ffff) as usize;
+        Some(if raw>=0x40000 {pc.wrapping_sub(0x80000usize.wrapping_sub(raw))} else {pc.wrapping_add(raw)})
+    }
+    fn nz(&mut self)->Option<()> {ensure(self.read()?&0xff00_001f==cbnz(X0,0))}
+    fn stack(&mut self,d:u32)->Option<u32> {
+        let w=self.read()?;
+        let off=if w&0xffc0_03ff==ldr_uoff(Width::B64,d,SP,0) {
+            (((w>>10)&4095) as u64)<<3
+        } else {
+            let raw=((w>>12)&511) as u64;
+            let depth=512u64.wrapping_sub(raw);
+            ensure(depth>=8 && depth<=256 && depth<=self.frame &&
+                w==ldur(Width::B64,d,FP,0i64.wrapping_sub(depth as i64)))?;
+            self.frame.wrapping_sub(depth)
+        };
+        ensure(off<=self.frame.saturating_sub(8) && off&7==0)?;
+        self.loads.push(off);
+        Some(w&!31u32)
+    }
+    fn input(&mut self,d:u32)->Option<u32> {
+        let w=self.word()?;let r=(w>>16)&31;
+        if w==mov_reg(d,r) {self.take(w)?;self.stable(r)} else {self.stack(d)}
+    }
+    fn spill(&mut self,d:u32,size:Width)->Option<u32> {
+        let w=self.read()?;let k=(w>>10)&4095;
+        ensure(w==str_uoff(size,d,SP,k))?;
+        let lo=(k as u64).wrapping_mul(size.bytes());
+        let hi=lo.wrapping_add(size.bytes());
+        ensure(hi<=self.frame)?;
+        self.writes.push((lo,hi));
+        Some(k)
+    }
+    // Both panic metadata stores are re-executed by the nonempty scalar tail.
+    fn bounds(&mut self,index:u32)->Option<u32> {
+        let a=self.word()?&31;self.stable(a)?;
+        self.spill(a,Width::B64)?;self.imm(X9)?;
+        ensure(self.read()?&0xffe0_001f==movk(X9,0,2))?;
+        self.spill(X9,Width::B64)?;
+        let arg=self.input(X1)?;
+        let len=(self.word()?>>16)&31;
+        if len!=X1 {
+            ensure(arg==self.stable(len)?)?;
+        }
+        self.take(cmp_reg(index,len))?;
+        self.cond(Cond::Hs)?;
+        Some(arg)
+    }
+    fn bounds_local(&mut self,index:u32)->Option<u32> {
+        let a=self.word()?&31;self.stable(a)?;
+        self.spill(a,Width::B64)?;self.imm(X9)?;
+        ensure(self.read()?&0xffe0_001f==movk(X9,0,2))?;
+        self.spill(X9,Width::B64)?;
+        let arg=self.stack(X9)?;
+        self.seq(&[mov_reg(X1,X9),cmp_reg(index,X9)])?;
+        self.cond(Cond::Hs)?;Some(arg)
+    }
+    fn checked_add(&mut self,d:u32,a:u32,b:u32)->Option<()> {
+        self.seq(&[mvn_reg(X0,b),cmp_reg(a,X0)])?;
+        self.cond(Cond::Hi)?;
+        self.take(add_reg(d,a,b))
+    }
+    fn checked_product(&mut self,t:u32)->Option<()> {
+        self.take(cmp_imm(X10,0))?;
+        if self.word()?==cset(X2,Cond::Ne) {
+            self.seq(&[cset(X2,Cond::Ne),mov_reg(t,X9),mov_reg(X0,X2)])?;
+            self.nz()
+        } else {
+            self.take(mov_reg(t,X9))?;self.cond(Cond::Ne)?;Some(())
+        }
+    }
+    fn multiply(&mut self,t:u32,a:u32)->Option<u32> {
+        let n=self.imm(X1)?;
+        self.seq(&[mul(X9,a,X1),umulh(X10,a,X1)])?;
+        self.checked_product(t)?;
+        Some(n)
+    }
+    fn induction(&mut self)->Option<(u32,u32,usize)> {
+        let i=self.dest()?;self.take(movz(i,0,0))?;
+        let n=self.limit(i)?;let exit=self.cond(Cond::Hs)?;
+        let v=self.dest()?;self.seq(&[mov_reg(v,i),add_imm(i,i,1)])?;
+        Some((v,n,exit))
+    }
+    fn int_mac(&mut self,acc:u32,t:u32,slot:u32)->Option<()> {
+        self.seq(&[sxt(Width::B8,X0,X9),ubfm64(X17,X0,0,31),
+            ldr_uoff(Width::B32,X0,SP,slot),0x9b31_7c09,sxt(Width::B32,X10,X9),
+            cmp_reg(X9,X10),cset(X2,Cond::Ne),ubfm64(X0,X9,0,31)])?;
+        let prod=self.spill(X0,Width::B32)?;
+        let flag=self.spill(X2,Width::B8)?;
+        ensure(flag<prod.wrapping_mul(4) || flag>=prod.wrapping_mul(4).wrapping_add(4))?;
+        self.take(mov_reg(X0,X2))?;self.nz()?;
+        self.seq(&[ldr_uoff(Width::B32,X9,SP,prod),add_reg(X0,acc,X9)&0x7fff_ffff,
+            mov_reg(t,X0),cmp_reg(X0,acc)&0x7fff_ffff,cset(X8,Cond::Lt),movz(X1,0,0),
+            ubfm64(X0,X9,31,31),cmp_reg(X8,X0)])?;
+        self.cond(Cond::Ne)?;
+        self.take(ubfm64(acc,t,0,31))
+    }
+    fn offset(&mut self,r:u32)->Option<u32> {
+        let mut v=self.imm(r)?;
+        if self.word()?&0xffe0_001f==movk(r,0,1) {v|=((self.read()?>>5)&65535)<<16;}
+        Some(v)
+    }
+    #[partial]
+    fn reduction(&mut self,first:usize)->Option<Tile> {
+        let ix=self.dest()?;self.take(movz(ix,0,0))?;
+        let width=self.limit(ix)?;
+        ensure(width>16)?;
+        self.cond(Cond::Hs)?;
+        let col=self.dest()?;
+        self.seq(&[mov_reg(col,ix),add_imm(ix,ix,1)])?;
+        let acc=self.dest()?;self.take(movz(acc,0,0))?;
+        let mut rows=1;
+        let mut float=false;
+        let mut stencil=false;
+        let mut row=0;
+        let mut depth=0;
+        let mut stride=0;
+        let mut pitch=0;
+        let mut offset=0;
+        let mut src=0;
+        let mut bound=0;
+        let mut t=0;
+        let mut end=0;
+        let mut inner=0;
+        if self.code.get(self.pc.wrapping_add(1)).copied()?&0xffc0_001f==cmp_imm(0,0) {
+            // out[j] += u8[(y+r)*stride+j+k] * i8[offset+r*pitch+k]
+            stencil=true;
+            let outer=self.pc.wrapping_add(1);
+            let (r,n,done)=self.induction()?;
+            rows=n;end=done;
+            inner=self.pc.wrapping_add(1);
+            let (k,m,back)=self.induction()?;
+            depth=m;ensure(back==outer && rows<=5 && depth<=5)?;
+            let y=(self.code.get(self.pc.wrapping_add(1))? >>5)&31;
+            row=self.stable(y)?;
+            self.checked_add(X0,y,r)?;
+            t=self.reg(self.code.get(self.pc.wrapping_add(4))?&31)?;
+            stride=self.multiply(t,X0)?;
+            self.checked_add(t,t,col)?;
+            self.checked_add(t,t,k)?;
+            bound=self.bounds_local(t)?;
+            src=self.stack(X9)?;
+            self.take(0x3860_6929|(t<<16))?;
+            let a=self.spill(X9,Width::B32)?;
+            let mut base=self.word()?&31;
+            if base==X0 {
+                offset=self.offset(X0)?;
+                base=self.dest()?;self.take(mov_reg(base,X0))?;
+            } else {
+                self.reg(base)?;offset=self.offset(base)?;
+            }
+            pitch=self.multiply(t,r)?;
+            self.checked_add(t,base,t)?;
+            self.checked_add(t,t,k)?;
+            ensure(self.bounds_local(t)?==bound && self.stack(X9)?==src)?;
+            self.take(0x3860_6929|(t<<16))?;
+            self.int_mac(acc,t,a)?;
+        } else {
+            // out[j] += a[y*stride+k] * a[offset+k*pitch+j].
+            let kk=self.dest()?;self.take(movz(kk,0,0))?;
+            row=self.stack(X11)?;
+            stride=self.imm(X0)?;
+            self.seq(&[umulh(X12,X11,X0),mul(X11,X11,X0)])?;
+            inner=self.pc;
+            depth=self.limit(kk)?;end=self.cond(Cond::Hs)?;
+            let k=self.dest()?;self.seq(&[mov_reg(k,kk),add_imm(kk,kk,1)])?;
+            if self.word()?==cmp_imm(X12,0) {
+                self.take(cmp_imm(X12,0))?;
+                t=self.dest()?;self.take(mov_reg(t,X11))?;self.cond(Cond::Ne)?;
+            } else {
+                self.seq(&[mov_reg(X9,X11),mov_reg(X10,X12)])?;
+                let put=self.pc.wrapping_add(if self.word()?==cmp_imm(X10,0) &&
+                    self.code.get(self.pc.wrapping_add(1)).copied()?==cset(X2,Cond::Ne){2}else{1});
+                t=self.reg(self.code.get(put)?&31)?;
+                self.checked_product(t)?;
+            }
+            self.checked_add(t,t,k)?;
+            bound=self.bounds(t)?;
+            let base=(self.word()?>>5)&31;
+            float=self.word()?==(0xb860_7809|(t<<16)|(base<<5));
+            let mut a=0;
+            if float {
+                src=self.stable(base)?;self.read()?;
+                a=self.spill(X9,Width::B32)?;
+            } else {
+                src=self.stack(X9)?;
+                self.seq(&[0x3860_6929|(t<<16),sxt(Width::B8,X0,X9)])?;
+                a=self.spill(X0,Width::B32)?;
+            }
+            let origin=self.dest()?;
+            offset=self.offset(origin)?;
+            pitch=self.imm(X1)?;
+            self.take(0x9b01_0000|(origin<<10)|(k<<5)|t)?;
+            self.checked_add(t,t,col)?;
+            ensure(self.bounds(t)?==bound)?;
+            if float {
+                self.seq(&[0xb860_7809|(t<<16)|(base<<5),ldr_uoff(Width::B32,X0,SP,a),
+                    0x1e27_0000,0x1e27_0121,0x1e21_0801,0x1e26_0020,ubfm64(X8,acc,0,31),
+                    0x1e27_0100,0x1e21_2800,0x1e26_0000,mov_reg(acc,X0)])?;
+            } else {
+                ensure(self.stack(X9)?==src)?;
+                self.take(0x3860_6929|(t<<16))?;
+                self.int_mac(acc,t,a)?;
+            }
+        }
+        self.take(b_rel((inner as i64).wrapping_sub(self.pc as i64)))?;
+        ensure(self.pc==end)?;
+        let y=if stencil {(row>>16)&31} else {ensure(self.stack(X0)?==row)?;X0};
+        let out_stride=self.multiply(t,y)?;
+        self.checked_add(t,t,col)?;
+        let capacity=self.bounds(t)?;
+        let dst=self.stack(X10)?;
+        self.take(0xb820_7940|(t<<16)|acc)?;
+        self.take(b_rel((first as i64).wrapping_sub(self.pc as i64)))?;
+        // Upper bounds for one complete output row. Integer dot products
+        // have at most 4095 terms of magnitude <= 32640, even with u8*i8.
+        ensure(if stencil {stride<=4095 && pitch<=1000} else if float {pitch<=1023} else {pitch<=4095})?;
+        ensure(stride>0 && pitch>0 && offset<=0x3fff_ffff && out_stride>=width)?;
+        Some(Tile{index:ix,width,depth,rows,stride,pitch,offset,out_stride,float,stencil,
+            src,dst,bound,capacity,row,channels:false,weights:[0;3]})
+    }
+
+    #[partial]
+    fn disjoint(&self)->bool {
+        for (i,&(lo,hi)) in self.writes.iter().enumerate() {
+            if self.loads.iter().any(|&x|lo<x.wrapping_add(8) && x<hi)
+                || self.writes.iter().take(i).any(|&(a,b)|lo<b && a<hi) {return false;}
+        }
+        true
+    }
+}
+
+impl CodeBuf {
+    #[partial]
+    pub fn vectorize_tiles(&mut self) {
+        let n=self.words.len();
+        if self.variable_sp || self.relocatable || self.frame<8 || n<64 || n>7600
+            || self.patches.iter().any(|p|matches!(p.kind,BranchKind::Adr(_)))
+            || self.words.iter().any(|&w|w&0x7c00_0000==0x1400_0000
+                || w&0xff00_0000==0x5400_0000 || w&0x7c00_0000==0x3400_0000
+                || w&0x1f00_0000==0x1000_0000 || w&0x3b00_0000==0x1800_0000) {return;}
+        // Resolve once to inspect edges. The caller resolves again after reindexing.
+        self.resolve_labels();
+        if self.lower_streams() {return;}
+        let mut plans=Vec::new();
+        for p in &self.patches {
+            if !matches!(p.kind,BranchKind::B) {continue;}
+            let Some(Some(&first))=self.labels.get(p.label).map(|x|x.as_ref()) else {continue;};
+            if first<1 || p.word_idx<first.wrapping_add(60) {continue;}
+            let start=first.wrapping_sub(1);
+            if self.words.get(start).copied().unwrap_or(0)&!31u32!=movz(0,0,0) {continue;}
+            let mut s=Scan{code:&self.words,pc:start,frame:self.frame,used:SCRATCH,
+                invariant:0,writes:Vec::new(),loads:Vec::new()};
+            let plan=if self.words.get(first).copied().unwrap_or(0)&0xffc0_001f==cmp_imm(0,0) {
+                s.reduction(first)
+            } else {s.channels(first)};
+            let Some(tile)=plan else {continue;};
+            if s.pc!=p.word_idx.wrapping_add(1) || !s.disjoint() ||
+                self.fixups.iter().any(|f|f.word_idx.wrapping_add(1)>=start && f.word_idx<s.pc)
+                || plans.iter().any(|&(a,b,_)|start<b && a<s.pc) {continue;}
+            plans.push((start,s.pc,tile));
+        }
+        if plans.is_empty(){return;}
+        let mut now=Vec::new();let mut out=Vec::new();
+        for (pc,&w) in self.words.iter().enumerate() {
+            for &(start,_,tile) in &plans {
+                if pc==start.wrapping_add(1) {
+                    let before=out.len();
+                    tile.emit(&mut out);
+                    // Keep later code at its original offset modulo one
+                    // 64-byte cache line. Skip padding on entry to the tail.
+                    let pad=16usize.wrapping_sub(out.len().wrapping_sub(before)%16)%16;
+                    if pad>1 {out.push(b_rel(pad as i64));}
+                    for _ in 0..(if pad>1 {pad.wrapping_sub(1)}else{pad}) {out.push(NOP);}
+                }
+            }
+            now.push(out.len());out.push(w);
+        }
+        if out.len()>8100 {return;}
+        now.push(out.len());
+        self.versions+=plans.len();self.reindex(&now);self.words=out;
+    }
+}

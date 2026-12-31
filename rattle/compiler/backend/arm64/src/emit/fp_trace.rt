@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Keep single-precision MIR values live across non-returning checks.
+//! Integer lowering reserves S0..S2. S16..S31 are volatile at calls,
+//! so only accept a straight path without calls or joins.
+use super::*;
+use mir::{Mode,WideOp};
+
+#[derive(Clone,Copy)]
+enum Node {Load,Alias(Operand),Op(BinaryOp,Operand,Operand),Store(Operand)}
+#[partial]
+fn node(s:&Statement<'_>)->Option<Node>{
+    match s{
+        Statement::Assign(_,Rvalue::RoundingCast(Mode::Strict,Ty::Float(Format::Binary32),Ty::MaybeNan(Format::Binary32),a))
+            |Statement::Assign(_,Rvalue::ChooseBits(Format::Binary32,a))=>Some(Node::Alias(*a)),
+        Statement::Assign(_,Rvalue::Binary(op,Ty::MaybeNan(Format::Binary32),a,b))
+            if matches!(op,BinaryOp::Add(Mode::Strict)|BinaryOp::Sub(Mode::Strict)|BinaryOp::Mul(Mode::Strict)|BinaryOp::Div(Mode::Strict))=>Some(Node::Op(*op,*a,*b)),
+        Statement::Assign(_,Rvalue::Load(p)) if p.ty==Ty::Float(Format::Binary32)
+            && p.projections.clone().all(|x|matches!(x,Projection::Further(_)))=>Some(Node::Load),
+        Statement::Store(p,x) if p.ty==Ty::Float(Format::Binary32)
+            && p.projections.clone().all(|x|matches!(x,Projection::Further(_)))=>Some(Node::Store(*x)),
+        _=>None
+    }
+}
+#[derive(Clone,Copy)]
+struct Life{defined:bool,uses:u32,last:usize,reg:u32,same:Option<Local>}
+#[partial]
+fn note(t:&mut [Life],a:Operand,k:usize){
+    if let Operand::Copy(l)=a{
+        let e=&mut t[l as usize];
+        if e.defined {e.uses+=1;e.last=k;}
+    }
+}
+#[partial]
+fn plan(body:&Body<'_>,size:usize)->Option<Vec<Life>>{
+    if body.clone().filter(|s|matches!(node(s),Some(Node::Op(..)))).take(3).count()<3{return None;}
+    let mut t=vec![Life{defined:false,uses:0,last:0,reg:0,same:None};size];
+    let mut store=false;
+    let mut loaded:Vec<(Operand,Operand,Local)>=Vec::new();
+    for (k,s) in body.clone().enumerate(){
+        let n=node(&s);
+        match n{
+            Some(Node::Store(x))=>{store=true;note(&mut t,x,k);}
+            Some(Node::Alias(a))=>note(&mut t,a,k),
+            Some(Node::Op(_,a,b))=>{note(&mut t,a,k);note(&mut t,b,k);}
+            _=>{}
+        }
+        match s{
+            Statement::Assign(l,rv)=>{
+                let x=Operand::Copy(l);
+                loaded.retain(|&(p,i,d)|p!=x && i!=x && d!=l);
+                if let Rvalue::Load(ref p)=rv {
+                    let mut path=p.projections.clone();
+                    if let Some(Projection::Further(i))=path.next(){
+                        if path.next().is_none() && p.pointer!=x && i!=x {
+                            if let Some(&(_,_,prev))=loaded.iter().find(|&&(ptr,j,_)|ptr==p.pointer && i==j){
+                                t[l as usize].same=Some(prev);
+                                // This synthetic use extends the register interval only.
+                                t[prev as usize].last=k;
+                            }else{loaded.push((p.pointer,i,l));}
+                        }
+                    }
+                }
+                if n.is_none() && !matches!(rv,Rvalue::Construct(..)|Rvalue::Extract(..)|Rvalue::Operand(_)
+                    |Rvalue::Intrinsic(Intrinsic::Wide(WideOp::OverflowingMul,_),_)
+                    |Rvalue::Binary(_,Ty::Usize|Ty::Bool|Ty::Int(_),_,_)|Rvalue::Unary(_,Ty::Usize|Ty::Bool|Ty::Int(_),_)){return None;}
+                if t[l as usize].defined{return None;}
+                t[l as usize].defined=true;
+            }
+            Statement::Store(..) if n.is_some()=>loaded.clear(),
+            Statement::Cond(_,a,b)=>{
+                let side=if b.is_empty(){a}else if a.is_empty(){b}else{return None;};
+                if !matches!(side.clone().last(),Some(Statement::Exit(_)|Statement::Unreachable|Statement::Abort(_))){return None;}
+            }
+            _=>return None
+        }
+    }
+    if store{Some(t)}else{None}
+}
+impl<'a,'b> FnCtx<'a,'b>{
+    fn in_s(&mut self,t:&[Life],op:Operand,tmp:u32)->u32{
+        if let Operand::Copy(l)=op{
+            let r=t[l as usize].reg;
+            if r!=0{return r;}
+        }
+        self.load_word(op,X0);self.b.emit(fmov_from_gpr(false,tmp,X0));tmp
+    }
+    #[partial]
+    pub(super) fn fp_trace(&mut self,body:&Body<'_>,depth:u64)->Result<bool,String>{
+        if body.clone().filter(|s|matches!(node(s),Some(Node::Op(..)))).take(3).count()<3{return Ok(false);}
+        let folded=self.bounds(body);
+        let trace=if let Some(ref b)=folded{b.as_body()}else{body.clone()};
+        let body=&trace;
+        let Some(mut t)=plan(body,self.mir_uses.len()) else{return Ok(false);};
+        // Larger aggregate assignments can call constant_copy, whose
+        // vector scratch registers overlap this trace. Also exclude the
+        // independent machine-level D16..D31 allocator for this function.
+        for s in body.clone(){
+            if let Statement::Assign(l,_)=s{
+                if self.home(l).size>64{return Ok(false);}
+            }
+        }
+        self.b.fp_live=true;
+        let mut end=[0usize;32];
+        let mut seq=body.clone();
+        let mut idx=0usize;
+        while !seq.is_empty(){
+            let mut orig=seq.clone();
+            if self.checked(&mut seq,depth)?{
+                while orig.byte_len()>seq.byte_len(){let _=orig.next();idx+=1;}
+                continue;
+            }
+            let Some(s)=seq.next() else{break;};
+            let k=idx;idx+=1;
+            let Some(mut n)=node(&s) else{
+                match s{
+                    Statement::Cond(x,a,b)=>self.emit_cond(x,&a,&b,depth)?,
+                    _=>self.emit_statement(s,depth)?
+                }
+                continue;
+            };
+            if let Node::Store(x)=n{
+                let Statement::Store(p,_)=s else{unreachable!()};
+                let r=self.in_s(&t,x,0);
+                self.eval_place(&p,X10)?;
+                self.b.emit(0xbd00_0140|r);
+                continue;
+            }
+            let Statement::Assign(l,rv)=s else{unreachable!()};
+            let e=t[l as usize];
+            if let Some(prev)=e.same{n=Node::Alias(Operand::Copy(prev));}
+            if let Node::Alias(Operand::Copy(src))=n{
+                let old=t[src as usize].reg;
+                if old!=0 && self.mir_uses[l as usize]==e.uses {
+                    end[old as usize]=end[old as usize].max(e.last);
+                    t[l as usize].reg=old;continue;
+                }
+            }
+            let r=(16u32..32).find(|i|end[*i as usize]<=k).unwrap_or(2);
+            match n{
+                Node::Load=>{
+                    let Rvalue::Load(p)=rv else{unreachable!()};
+                    self.eval_place(&p,X10)?;self.b.emit(0xbd40_0140|r);
+                }
+                Node::Alias(a)=>{
+                    let x=self.in_s(&t,a,0);
+                    if x!=r {self.b.emit(0x1e20_4000|(x<<5)|r);}
+                }
+                Node::Op(op,a,b)=>{
+                    let x=self.in_s(&t,a,0);let y=self.in_s(&t,b,1);
+                    self.b.emit(match op{
+                        BinaryOp::Add(_)=>fadd(false,r,x,y),BinaryOp::Sub(_)=>fsub(false,r,x,y),
+                        BinaryOp::Mul(_)=>fmul(false,r,x,y),_=>fdiv(false,r,x,y)
+                    });
+                }
+                _=>unreachable!()
+            }
+            if r==2 || self.mir_uses[l as usize]!=e.uses{
+                self.b.emit(fmov_to_gpr(false,X0,r));self.store_word(l,X0);
+            }
+            if r!=2{t[l as usize].reg=r;end[r as usize]=e.last;}
+        }
+        self.b.mir_rewritten=true;
+        Ok(true)
+    }
+}

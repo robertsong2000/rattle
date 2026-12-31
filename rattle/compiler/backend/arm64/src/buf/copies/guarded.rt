@@ -1,0 +1,302 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Late lowering of checked scalar operations. Only enter functions where
+//! every local PC-relative branch is still described by a symbolic edge.
+use super::{BranchKind, CodeBuf};
+use super::trace::effects;
+use crate::arm64::*;
+
+fn frame_store(w:u32,frame:u64)->Option<u64>{
+    let (d,false,3)=crate::buf::promote::access(w,frame)? else{return None;};
+    Some(d)
+}
+
+impl CodeBuf {
+    #[partial]
+    pub fn guarded_scalar(&mut self,ranges:&[(u64,u64)]) {
+        let n=self.words.len();
+        if n<48 || n>30000 || self.frame<16 || self.frame>1048576 || self.variable_sp || self.relocatable
+            || self.patches.iter().any(|p| matches!(p.kind,BranchKind::Adr(_)))
+            || !self.patches.iter().any(|p|matches!(self.labels.get(p.label),Some(Some(t)) if *t<p.word_idx)) {return;}
+        let mut fixed=vec![false;n];
+        let mut incoming=vec![0usize;n];
+        for f in &self.fixups {
+            for j in f.word_idx..f.word_idx.wrapping_add(2) {
+                if let Some(t)=fixed.get_mut(j){*t=true;}
+            }
+        }
+        for p in &self.patches {
+            if let Some(t)=fixed.get_mut(p.word_idx){*t=true;}
+            if let Some(Some(k))=self.labels.get(p.label) {
+                if let Some(t)=incoming.get_mut(*k){*t=t.wrapping_add(1);}
+            }
+        }
+        for (i,&w) in self.words.iter().enumerate(){
+            if w&0x7c00_0000==0x1400_0000 || w&0xff00_0000==0x5400_0000 || w&0x7c00_0000==0x3400_0000
+                || w&0x7e00_0000==0x3600_0000 || w&0x1f00_0000==0x1000_0000 || w&0x3b00_0000==0x1800_0000 {
+                if !self.patches.iter().any(|p|p.word_idx==i) {return;}
+            }
+        }
+        let mut cut=fixed;
+        for (i,&c) in incoming.iter().enumerate(){
+            if c!=0 {if let Some(t)=cut.get_mut(i){*t=true;}}
+        }
+        let live=self.trace_live();
+        let mut skip=vec![false;n];
+        let mut sink=vec![(0usize,0usize);n];
+        let mut refs=vec![0usize;(self.frame as usize).wrapping_add(1)];
+        for &w in &self.words {
+            if let Some((d,_,_))=crate::buf::promote::access(w,self.frame){
+                if let Some(v)=refs.get_mut(d as usize){*v=v.wrapping_add(1);}
+            }
+        }
+        for p in &self.patches {
+            let pc=p.word_idx;
+            if pc<5 || incoming.get(pc)!=Some(&0){continue;}
+            let Some(Some(cold))=self.labels.get(p.label).copied() else{continue;};
+            if cold<=pc || cold>=n || incoming.get(cold)!=Some(&1) {continue;}
+            // The location record is a distinct MIR home. Its only address
+            // is passed to the terminating failure block, never the hot path.
+            if matches!(p.kind,BranchKind::Cond(Cond::Hs)|BranchKind::Flags(2)) {
+                let Some(&cmp)=self.words.get(pc.wrapping_sub(1)) else{continue;};
+                if cmp&0xffe0_fc1f!=cmp_reg(0,0){continue;}
+                // The edge must be the only way into the cold block.
+                let prev=cold.wrapping_sub(1);
+                if self.words.get(prev)!=Some(&RET) && self.words.get(prev)!=Some(&brk(3))
+                    && !self.patches.iter().any(|q|q.word_idx==prev && matches!(q.kind,BranchKind::B)){continue;}
+                if self.fixups.iter().any(|f|f.word_idx==cold){continue;}
+                for gap in 0usize..=3 {
+                    let start=pc.wrapping_sub(5).wrapping_sub(gap);
+                    if start>=n || (start..pc).any(|j|cut.get(j)!=Some(&false)) {continue;}
+                    let Some(&[st,a,b,last])=self.words.get(start..start.wrapping_add(4)) else {continue;};
+                    if a&0xffe0_001f!=movz(X9,0,0) || b&0xffe0_001f!=movk(X9,0,2) || last&31!=X9 {continue;}
+                    let Some(dep)=frame_store(st,self.frame) else{continue;};
+                    if dep<16 || dep>self.frame || dep&7!=0 || frame_store(last,self.frame)!=Some(dep.wrapping_sub(8))
+                        || !ranges.contains(&(dep,16u64))
+                        || self.escaped.iter().filter(|&&d|d<=dep && d>dep.wrapping_sub(16)).count()!=1
+                        || self.far.iter().any(|&(_,_,d)|d<=dep && d>dep.wrapping_sub(16))
+                        || (0..16).any(|j|refs.get(dep.wrapping_sub(j) as usize).copied()!=Some(if j==0 || j==8 {1}else{0})) {continue;}
+                    let Some(block)=self.words.get(cold..cold.wrapping_add(16).min(n)) else {continue;};
+                    if !block.contains(&brk(3)) {continue;}
+                    let addr=if dep<4096 {block.iter().take(3).any(|&w|w==sub_imm(X2,FP,dep as u32))}
+                    else {block.windows(2).take(3).any(|s|s==[sub_imm12(X2,FP,(dep>>12) as u32),sub_imm(X2,X2,(dep&4095) as u32)])};
+                    if !addr {continue;}
+                    let mut end=start.wrapping_add(4);
+                    let len=(cmp>>16)&31;
+                    let needed=live.get(pc.wrapping_add(1)).copied().unwrap_or(u32::MAX);
+                    if gap==1 && self.words.get(end)==Some(&mov_reg(X1,len)) && len!=X9 && len!=X1
+                        && (cmp>>5)&31!=X1 && needed&2==0 {end=end.wrapping_add(1);}
+                    if (end..pc).any(|j|{
+                        let op=self.words.get(j).copied().unwrap_or(0);
+                        let (r,d)=effects(op);
+                        // Only a register move, a MOVZ or a direct frame reload may
+                        // separate the location stores from the comparison.
+                        if j!=pc.wrapping_sub(1) && op!=mov_reg(op&31,(op>>16)&31)
+                            && op&0xff80_0000!=movz(0,0,0)
+                            && !matches!(crate::buf::promote::access(op,self.frame),Some((_,true,_))){return true;}
+                        r&(1<<X9)!=0 || d&(1u32<<(st&31) | 1<<X9)!=0
+                    }) || needed&(1<<X9)!=0 {continue;}
+                    if let Some(t)=sink.get_mut(cold){*t=(start,end);}
+                    for j in start..end {if let Some(t)=skip.get_mut(j){*t=true;}}
+                    break;
+                }
+            }
+            // An unaddressed pair (u32, bool) written once and only read
+            // immediately on success. Keep the product in its W register.
+            let k=pc.wrapping_sub(5);
+            let Some(&[set,ext,lo,flag,mov,_,load])=self.words.get(k..pc.wrapping_add(2)) else{continue;};
+            if !matches!(p.kind,BranchKind::Test(true)|BranchKind::Cbnz(X0))
+                || set!=cset(X2,Cond::Ne) || ext!=ubfm64(X0,X9,0,31)
+                || mov!=mov_reg(X0,X2) || lo&31!=X0 || flag&31!=X2 || load&31>=FP
+                || (k..pc).any(|j|cut.get(j)!=Some(&false)) || cut.get(pc.wrapping_add(1))!=Some(&false) {continue;}
+            let Some((d,false,2))=crate::buf::promote::access(lo,self.frame) else{continue;};
+            if d<8 || d>self.frame || d&7!=0 || !ranges.iter().any(|&(a,s)|a==d && s>=5 && s<=8)
+                || crate::buf::promote::access(flag,self.frame)!=Some((d.wrapping_sub(4),false,0))
+                || crate::buf::promote::access(load,self.frame)!=Some((d,true,2))
+                || self.escaped.iter().any(|&v|v<=d && v>d.wrapping_sub(8))
+                || self.far.iter().any(|&(_,_,v)|v<=d && v>d.wrapping_sub(8))
+                || (0..8).any(|j|refs.get(d.wrapping_sub(j) as usize).copied()!=Some(if j==0{2}else if j==4{1}else{0})) {continue;}
+            for j in k.wrapping_add(1)..pc.wrapping_sub(1){if let Some(t)=skip.get_mut(j){*t=true;}}
+            if let Some(t)=self.words.get_mut(pc.wrapping_add(1)){*t=ubfm64(load&31,X9,0,31);}
+        }
+        if skip.iter().any(|&x|x) {
+            let mut out=Vec::new();
+            let mut now=Vec::new();
+            for (i,&w) in self.words.iter().enumerate(){
+                now.push(out.len());
+                if let Some(&(start,end))=sink.get(i){
+                    if let Some(s)=self.words.get(start..end){out.extend_from_slice(s);}
+                }
+                if skip.get(i)==Some(&false){out.push(w);}
+            }
+            now.push(out.len());self.reindex(&now);self.words=out;
+        }
+        if self.words.len()<8100 {
+            self.resolve_labels();
+            self.version_scalar_loops();
+        }
+    }
+}
+
+impl CodeBuf{
+    // For code without inline prefixes, all control transfers remain
+    // symbolic and compaction can still move the individual instructions.
+    #[partial]
+    pub fn shrink_guards(&mut self)->Vec<bool>{
+        let n=self.words.len();
+        let live=self.trace_live();
+        let mut cut=vec![false;n];
+        let mut remove=vec![false;n];
+        for &v in &self.labels{if let Some(pc)=v{if let Some(k)=cut.get_mut(pc){*k=true;}}}
+        for f in &self.fixups{for i in 0..2{
+            if let Some(k)=cut.get_mut(f.word_idx.wrapping_add(i)){*k=true;}
+        }}
+        for q in &self.patches{if let Some(k)=cut.get_mut(q.word_idx){*k=true;}}
+        // MOVZ/MOVK of a complemented small threshold can be a single
+        // MOVN. Neither value nor condition flags change at the join.
+        for pc in 0..n{
+            let Some(&w)=self.words.get(pc) else{continue;};
+            if cut.get(pc)!=Some(&false){continue;}
+            let d=w&31;
+            let k=if w&0xffe0_0000==movz(0,0,0){65535-((w>>5)&65535)}
+                else if w&!31u32==0xb27f_7be0{1}
+                else if w&!31u32==0xb27e_77e0{3}
+                else{continue;};
+            let first=if w&0xffe0_0000==movz(0,0,0){1}else{2};
+            let count=4-first;
+            if !(0..count).all(|i|{
+                let a=pc.wrapping_add(1+i);
+                cut.get(a)==Some(&false) && self.words.get(a)==Some(&movk(d,65535,(first+i) as u32))
+            }){continue;}
+            if let Some(v)=self.words.get_mut(pc){*v=movn(d,k,0);}
+            for j in 1..=count{if let Some(z)=remove.get_mut(pc+j){*z=true;}}
+        }
+        // Turn materialized multiply-overflow tests into direct flag
+        // branches. NZCV retains the original compare on both successors.
+        for q in &mut self.patches{
+            let pc=q.word_idx;
+            if pc<5 || self.labels.contains(&Some(pc)) || !matches!(q.kind,BranchKind::Test(true)|BranchKind::Cbnz(X0)){continue;}
+            let Some(Some(t))=self.labels.get(q.label).copied() else{continue;};
+            let used=live.get(t).copied().unwrap_or(u32::MAX)|live.get(pc+1).copied().unwrap_or(u32::MAX);
+            if used&5!=0 || self.words.get(pc-1)!=Some(&mov_reg(X0,X2)){continue;}
+            let off=if self.words.get(pc-2)==Some(&cset(X2,Cond::Ne)){2}
+                else if matches!(self.words.get(pc-2),Some(&v) if v==mov_reg(v&31,X9) && v&31>2 && v&31<FP)
+                    && self.words.get(pc-3)==Some(&cset(X2,Cond::Ne)){3}else{continue;};
+            let at=pc-off;
+            if cut.get(at-1)!=Some(&false) || (at..pc).any(|j|cut.get(j)!=Some(&false)){continue;}
+            let Some(&cmp)=self.words.get(at-1) else{continue;};
+            if cmp!=cmp_reg(X9,X10) && cmp!=cmp_imm(X10,0){continue;}
+            if let Some(v)=remove.get_mut(at){*v=true;}
+            if let Some(v)=remove.get_mut(pc-1){*v=true;}
+            q.kind=BranchKind::Cond(Cond::Ne);
+            if cmp!=cmp_reg(X9,X10) || used&(1<<X10)!=0 || cut.get(at-1)!=Some(&false)
+                || cut.get(at-2)!=Some(&false){continue;}
+            let Some(&ext)=self.words.get(at-2) else{continue;};
+            let op=if ext==sxt(Width::B32,X10,X9){0xeb29_c13f}
+                else if ext==ubfm64(X10,X9,0,31){0xeb29_413f}else{continue;};
+            if let Some(v)=self.words.get_mut(at-1){*v=op;}
+            if let Some(v)=remove.get_mut(at-2){*v=true;}
+        }
+        // Forward only exact, aligned frame values. Conditional exits do
+        // not invalidate the fallthrough state. Reset at joins, unknown
+        // instructions, pointer stores and relocations.
+        let mut facts=[0u64;32];
+        let mut join=vec![false;n];
+        let mut boundary=vec![false;n];
+        // Ignore unused MIR labels. Only reachable branch targets start a
+        // new trace. A label on a load still generates a fresh fact.
+        for q in &self.patches {
+            if let Some(Some(i))=self.labels.get(q.label){if let Some(a)=join.get_mut(*i){*a=true;}}
+            if let Some(a)=boundary.get_mut(q.word_idx){*a=true;}
+        }
+        for f in &self.fixups{for k in 0..2{
+            if let Some(a)=boundary.get_mut(f.word_idx+k){*a=true;}
+        }}
+        for (i,w) in self.words.iter_mut().enumerate(){
+            if join.get(i)==Some(&true) {facts=[0;32];}
+            if boundary.get(i)!=Some(&false) {
+                if *w&0xff00_0010!=0x5400_0000 && *w&0x7c00_0000!=0x3400_0000 {facts=[0;32];}
+                continue;
+            }
+            if remove.get(i)==Some(&true){continue;}
+            let d=*w&31;
+            let b=(*w>>16)&31;
+            let (reads,defs)=effects(*w);
+            if reads==u32::MAX {facts=[0;32];continue;}
+            let mut val=0;
+            if let Some((dep,load,width))=crate::buf::promote::access(*w,self.frame) {
+                if dep>self.frame || dep==0 || dep&7!=0 || width<2 {facts=[0;32];continue;}
+                let key=dep|width as u64;
+                if load && d<FP {
+                    // A narrow store establishes only the low 32 bits.
+                    // Extract them explicitly unless a load zero-extended them.
+                    if let Some(r)=facts.iter().position(|&k| k&!4==key) {
+                        if facts.get(d as usize)==Some(&key){
+                            if let Some(k)=remove.get_mut(i){*k=true;}
+                        }else if facts.get(r)==Some(&key){*w=mov_reg(d,r as u32);}
+                        else{*w=ubfm64(d,r as u32,0,31);}
+                    }
+                    val=key;
+                }else if !load {
+                    for t in &mut facts {if *t&!7==dep {*t=0;}}
+                    if d<FP {if let Some(t)=facts.get_mut(d as usize){*t=if width==3{key}else{key|4};}}
+                    continue;
+                }
+            }else if *w==mov_reg(d,b) {
+                val=facts.get(b as usize).copied().unwrap_or(0);
+            }else if defs==0 && !(*w==cmp_reg((*w>>5)&31,b) || *w==cmp_imm((*w>>5)&31,(*w>>10)&4095)) {
+                facts=[0;32];continue;
+            }
+            if defs==1u32<<d && d<FP {
+                if let Some(k)=facts.get_mut(d as usize){*k=val;}
+                if (*w==mov_reg(d,b) || *w==ubfm64(d,(*w>>5)&31,0,31))
+                    && live.get(i+1).copied().unwrap_or(u32::MAX)&defs==0 {
+                    if let Some(k)=remove.get_mut(i){*k=true;}
+                    if let Some(k)=facts.get_mut(d as usize){*k=0;}
+                }
+            }else if defs!=0 && (d!=31 || defs!=1u32<<31) {facts=[0;32];}
+        }
+        // Reduce checked power-of-two scaling after planning loops. Both
+        // halves of the product remain exact, including on overflow edges.
+        for pc in 2..n {
+            if (pc-2..=pc).any(|j| cut.get(j)!=Some(&false) || remove.get(j)!=Some(&false)){continue;}
+            let Some(&[m,l,h])=self.words.get(pc-2..=pc) else{continue;};
+            let after=live.get(pc+1).copied().unwrap_or(u32::MAX);
+            let r=m&31;let k=(m>>5)&65535;let a=(l>>5)&31;
+            if k>1 && k.is_power_of_two() && r<FP && r!=a && r!=X9 && a!=X9 &&
+                m==movz(r,k,0) && l==lsl_imm(X9,a,k.trailing_zeros()) &&
+                (h==umulh(X10,a,r) || h==umulh(X10,r,a)) {
+                if let Some(v)=self.words.get_mut(pc){*v=lsr_imm(X10,a,64-k.trailing_zeros());}
+                if after&(1<<r)==0 {if let Some(v)=remove.get_mut(pc-2){*v=true;}}
+            }
+            // Signed 32 x 32 multiplication has a 64-bit exact result.
+            let u=(m>>5)&31;
+            if h==mul(X9,X0,X1) && m==sxt(Width::B32,X0,u) && l==sxt(Width::B32,X1,a) &&
+                a!=X0 && after&3==0 {
+                if let Some(v)=self.words.get_mut(pc){*v=0x9b20_7c09|(u<<5)|(a<<16);}
+                if let Some(v)=remove.get_mut(pc-2..pc){v.fill(true);}
+            }
+            if l==sxt(Width::B32,X10,X9) && h==cmp_reg(X9,X10) && after&(1<<X10)==0 {
+                if let Some(v)=self.words.get_mut(pc){*v=0xeb29_c13f;}
+                if let Some(v)=remove.get_mut(pc-1){*v=true;}
+            }
+        }
+        // Reuse the just-stored byte without changing any visible memory.
+        // Large frames materialize its address with one or two SUBs.
+        for pc in 4..n {
+            if self.words.get(pc)!=Some(&ldr_uoff(Width::B8,X0,X15,0)){continue;}
+            for k in 1..=2 {
+                if pc<2*k+1{continue;}
+                let b=pc-2*k-1;
+                if (b..=pc).any(|j|cut.get(j)!=Some(&false)||remove.get(j)!=Some(&false)){continue;}
+                let Some(&m)=self.words.get(b) else{continue;};
+                if m&0xffc0_03ff!=if k==1{sub_imm(X15,FP,0)}else{sub_imm12(X15,FP,0)}
+                    || k==2 && !matches!(self.words.get(b+1),Some(&w) if w&0xffc0_03ff==sub_imm(X15,X15,0))
+                    || self.words.get(b..b+k)!=self.words.get(pc-k..pc)
+                    || self.words.get(b+k)!=Some(&str_uoff(Width::B8,X2,X15,0)){continue;}
+                if let Some(v)=self.words.get_mut(pc){*v=uxt(Width::B8,X0,X2);}
+                if let Some(v)=remove.get_mut(pc-k..pc){v.fill(true);}
+            }
+        }
+        remove
+    }
+}

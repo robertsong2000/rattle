@@ -1,0 +1,250 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Checked interleaved integer streams with a spilled induction variable.
+//! Version only at index zero. Leave at least one complete iteration in
+//! the scalar loop to reconstruct the original register and frame state.
+use super::{Scan,CodeBuf,Prefix,BranchKind,ensure};
+use super::dot::constant;
+use crate::arm64::*;
+
+#[derive(Clone,Copy)]
+struct Run {slot:u32,index:u32,count:u32}
+
+impl Run {
+    fn enter(self,p:&mut Prefix) {
+        p.save(&[X0,X1,X2,X3,X4,X5,X9,X10,X16,X17]);
+        p.seq(&[ldr_uoff(Width::B64,X0,SP,self.slot),cmp_imm(X0,0)]);
+        p.guard(Cond::Ne);
+    }
+    fn commit(self,p:&mut Prefix,n:u32){
+        constant(p,X0,n);
+        p.put(str_uoff(Width::B64,X0,SP,self.slot));
+        p.finish();
+    }
+}
+
+// Check [0,len) in elements. Convert to exclusive byte end for alias tests.
+fn slice(p:&mut Prefix,base:u32,lim:u32,len:u32,scale:u32,r:u32,stop:u32) {
+    constant(p,stop,len);
+    p.seq(&[lim|X9,cmp_reg(X9,stop)]);p.guard(Cond::Lo);
+    if scale!=0 {p.put(lsl_imm(stop,stop,scale));}
+    p.put(base|r);p.separate(r,stop,X9);
+}
+fn distinct(p:&mut Prefix,a:u32,end_a:u32,b:u32,end_b:u32) {
+    p.seq(&[cmp_reg(a,end_b),b_cond(Cond::Hs,3),cmp_reg(b,end_a)]);p.guard(Cond::Lo);
+}
+
+impl<'a> Scan<'a> {
+    fn run_header(&mut self)->Option<Run> {
+        let slot=(self.word()?>>10)&4095;
+        self.take(ldr_uoff(Width::B64,X0,SP,slot))?;
+        let count=if self.word()?&0xff80_001f==movz(X1,0,0) {
+            let n=self.const32(X1)?;self.take(cmp_reg(X0,X1))?;n
+        }else{self.limit(X0)?};
+        ensure(count>=9 && count<=0x1000000)?;
+        if self.word()?==cset(X0,Cond::Lo){
+            self.seq(&[cset(X0,Cond::Lo),mov_reg(X17,X0)])?;
+            ensure(self.read()?&0xff00_001f==cbz(X0,0))?;
+        }else{self.cond(Cond::Hs)?;}
+        self.take(ldr_uoff(Width::B64,X9,SP,slot))?;
+        let index=self.spill(X9,Width::B64)?;
+        self.take(add_imm(X0,X9,1))?;
+        ensure(slot==self.spill(X0,Width::B64)?)?;
+        Some(Run{slot,index,count})
+    }
+    fn bias(&mut self,d:u32,a:u32)->Option<u32>{
+        self.seq(&[mvn_reg(X0,a),mov_reg(X17,X0)])?;
+        let off=self.imm(X0)?;ensure(off<=4095)?;
+        self.take(cmp_reg(X0,X17))?;self.cond(Cond::Hi)?;
+        self.take(add_imm(d,a,off))?;Some(off)
+    }
+    fn pcm_byte(&mut self,base:u32,t:u32,off:u32,src:u32,len:u32)->Option<()> {
+        self.take(mov_reg(X0,base))?;
+        match off {
+            1=>self.take(0xb27f_7be1)?,
+            2=>self.seq(&[movz(X1,65533,0),movk(X1,65535,1)])?,
+            3=>self.take(0xb27e_77e1)?,
+            _=>return None,
+        }
+        self.seq(&[movk(X1,65535,2),movk(X1,65535,3),cmp_reg(X0,X1)])?;
+        self.cond(Cond::Hi)?;self.take(add_imm(t,base,off))?;
+        ensure(self.span(t)?==len && self.stack(X10)?==src)?;
+        self.take(0x3860_6949|(t<<16))
+    }
+    pub(super) fn checked_word_sum(&mut self,a:u32,b:u32)->Option<()>{
+        self.seq(&[cmp_reg(X0,a)&0x7fff_ffff,cset(X8,Cond::Lt),movz(X1,0,0),
+             ubfm64(X0,b,31,31),cmp_reg(X8,X0)])?;
+        self.cond(Cond::Ne)?;Some(())
+    }
+    fn unpack(&mut self,base:u32,t:u32,off:u32,src:u32,len:u32)->Option<u32>{
+        let low=self.spill(X9,Width::B32)?;
+        self.pcm_byte(base,t,off,src,len)?;
+        self.seq(&[sxt(Width::B8,X0,X9),ubfm64(X17,X0,0,31),movz(X0,256,0),
+             0x9b31_7c09,sxt(Width::B32,X10,X9),cmp_reg(X9,X10),cset(X2,Cond::Ne)])?;
+        if off==1 {self.product_check()?;}else{
+            // The second high byte reuses the first one's x15 scratch.
+            ensure(self.used&(1<<X15)!=0)?;
+            self.take(ubfm64(X0,X9,0,31))?;
+            let product=self.spill(X0,Width::B32)?;
+            self.product_flag(product)?;
+        }
+        self.seq(&[ldr_uoff(Width::B32,X0,SP,low),0x0b09_0000])?;
+        let mut result=0;
+        if off==1 {result=self.spill(X0,Width::B32)?;}else{self.take(mov_reg(t,X0))?;}
+        self.take(ldr_uoff(Width::B32,X1,SP,low))?;
+        self.checked_word_sum(X1,X9)?;Some(result)
+    }
+    #[partial]
+    fn downmix(&mut self,c:Run,p:&mut Prefix)->Option<()>{
+        self.seq(&[movz(X0,4,0),mov_reg(X1,X9),lsl_imm(X9,X9,2),umulh(X10,X0,X1)])?;
+        let t=self.reg_at(if self.code.get(self.pc.wrapping_add(1))==Some(&cset(X2,Cond::Ne)){2}else{1},0)?;
+        self.checked_product(t)?;
+        let base=self.reg_at(5,0)?;
+        let offset=self.bias(base,t)?;
+        let len=self.span(base)?;let src=self.stack(X10)?;
+        self.take(0x3860_6949|(base<<16))?;
+        ensure(t!=X15 && base!=X15)?;let left=self.unpack(base,t,1,src,len)?;
+        self.pcm_byte(base,t,2,src,len)?;
+        self.unpack(base,t,3,src,len)?;
+        self.seq(&[ldr_uoff(Width::B32,X0,SP,left),add_reg(X0,X0,t)&0x7fff_ffff,
+              mov_reg(base,X0),ldr_uoff(Width::B32,X1,SP,left)])?;
+        self.checked_word_sum(X1,t)?;
+        self.seq(&[sxt(Width::B32,X0,base),movz(X1,1,0),asrv(X0,X0,X1),ubfm64(base,X0,0,31),
+              ldr_uoff(Width::B64,X0,SP,c.index)])?;
+        let pad=65535u32.wrapping_sub(self.imm(X1)?);ensure(pad<=4095)?;
+        self.seq(&[movk(X1,65535,1),movk(X1,65535,2),movk(X1,65535,3),cmp_reg(X0,X1)])?;
+        self.cond(Cond::Hi)?;
+        self.seq(&[ldr_uoff(Width::B64,X0,SP,c.index),add_imm(t,X0,pad)])?;
+        let capacity=self.span(t)?;let dst=self.stack(X10)?;
+        self.take(0xb820_7940|(t<<16)|base)?;
+
+        let n=(c.count-1)&!7u32;
+        c.enter(p);
+        slice(p,src,len,n*4+offset,0,X0,X3);
+        slice(p,dst,capacity,n+pad,2,X1,X4);
+        distinct(p,X0,X3,X1,X4);
+        constant(p,X2,pad*4);
+        p.seq(&[add_imm(X0,X0,offset),add_reg(X1,X1,X2)]);
+        let top=p.words.len();
+        // Little-endian pairs, signed floor average without saturating,
+        // widen both halves and store eight i32 results.
+        p.seq(&[0x4cdf_8400,0x4e61_0400,0x0f10_a401,0x4f10_a402,0xac81_0821,cmp_reg(X0,X3)]);
+        p.repeat(top,Cond::Lo);c.commit(p,n);Some(())
+    }
+}
+impl CodeBuf {
+    #[partial]
+    pub(super) fn packed_stream(&self,start:usize,end:usize)->Option<Prefix>{
+        ensure(end.wrapping_sub(start)>=64)?;
+        let mut s=Scan{code:&self.words,pc:start,frame:self.frame,used:0x3073f,invariant:0,writes:Vec::new(),loads:Vec::new()};
+        let mut p=Prefix::new();
+        let c=s.run_header()?;
+        let mut edges:Vec<(usize,usize)>=Vec::new();
+        if s.word()?==movz(X0,4,0){s.downmix(c,&mut p)?;}else{s.decimate(c,&mut p,&mut edges)?;}
+        ensure(s.pc==end && s.disjoint() && s.invariant&s.used==0)?;
+        if self.fixups.iter().any(|f|f.word_idx.wrapping_add(1)>=start && f.word_idx<=end){return None;}
+        for q in &self.patches {
+            let t=self.labels.get(q.label).copied().flatten()?;
+            if start<t && t<=end || t==start && q.word_idx>=start && q.word_idx<end{
+                ensure(edges.contains(&(q.word_idx,t)))?;
+            }
+        }
+        Some(p)
+    }
+}
+
+impl<'a> Scan<'a>{
+    fn pack_byte(&mut self,c:Run,acc:u32,t:u32,v:u32)->Option<(u32,u32,u32,u32)>{
+        self.take(sxt(Width::B32,X0,acc))?;
+        let shift=self.imm(X1)?;ensure(shift<=31)?;
+        self.seq(&[asrv(X0,X0,X1),ubfm64(X0,X0,0,31),ubfm64(v,X0,0,7),
+           movz(X0,2,0),ldr_uoff(Width::B64,X1,SP,c.index),lsl_imm(X9,X1,1),umulh(X10,X0,X1)])?;
+        self.checked_product(t)?;
+        let bias=self.bias(t,t)?;
+        let cap=self.span(t)?;
+        let r=(self.word()?>>5)&31;
+        self.take(0x3820_6800|(t<<16)|(r<<5)|v)?;
+        Some((shift,bias,cap,self.stable(r)?))
+    }
+    #[partial]
+    fn decimate(&mut self,c:Run,p:&mut Prefix,edges:&mut Vec<(usize,usize)>)->Option<()>{
+        let acc=self.dest()?;
+        self.seq(&[movz(acc,0,0),movz(X9,0,0)])?;
+        let j=self.spill(X9,Width::B64)?;
+        let inner=self.pc;
+        self.take(ldr_uoff(Width::B64,X0,SP,j))?;
+        let depth=self.limit(X0)?;ensure(depth>=4 && depth<=32)?;
+        let test=self.pc;
+        let exit=self.cond(Cond::Hs)?;
+        self.take(ldr_uoff(Width::B64,X9,SP,j))?;
+        let v=self.dest()?;
+        self.seq(&[mov_reg(v,X9),add_imm(X0,X9,1),str_uoff(Width::B64,X0,SP,j)])?;
+        let step=self.imm(X0)?;ensure(step>=1 && step<=4 && depth%step==0)?;
+        self.take(ldr_uoff(Width::B64,X1,SP,c.index))?;
+        let op=self.read()?;
+        ensure(op==mul(X9,X0,X1) || (step!=3 && op==lsl_imm(X9,X1,step/2)))?;
+        self.take(umulh(X10,X0,X1))?;
+        let t=self.reg_at(if self.code.get(self.pc.wrapping_add(1))==Some(&cset(X2,Cond::Ne)){2}else{1},0)?;
+        self.checked_product(t)?;
+        self.checked_add(t,t,v)?;
+        let len=self.span(t)?;let src=self.stack(X10)?;
+        self.take(0xb860_7940|(t<<16)|t)?;
+        let max_weights=self.span(v)?;let weights=self.stream_base(v,false)?;
+        self.seq(&[sxt(Width::B32,X0,t),sxt(Width::B32,X1,X9),mul(X9,X0,X1),
+            sxt(Width::B32,X10,X9),cmp_reg(X9,X10),cset(X2,Cond::Ne)])?;
+        self.product_check()?;
+        self.seq(&[add_reg(X0,acc,X9)&0x7fff_ffff,mov_reg(t,X0)])?;
+        self.checked_word_sum(acc,X9)?;
+        self.take(ubfm64(acc,t,0,31))?;
+        edges.push((self.pc,inner));
+        self.take(b_rel((inner as i64).wrapping_sub(self.pc as i64)))?;
+        ensure(self.pc==exit)?;edges.push((test,exit));
+        let (shift,bias,cap,dst)=self.pack_byte(c,acc,t,v)?;
+        ensure(shift<=16 && self.pack_byte(c,acc,t,v)?==(shift+8,bias+1,cap,dst))?;
+
+        // Validate all reads/writes before touching the destination.
+        let n=(c.count-1)&!3u32;
+        c.enter(p);
+        slice(p,src,len,(n-1)*step+depth,2,X0,X3);
+        slice(p,weights,max_weights,depth,2,X1,X4);
+        slice(p,dst,cap,bias+2*n,0,X2,X5);
+        distinct(p,X0,X3,X2,X5);
+        distinct(p,X1,X4,X2,X5);
+        // abs(INT_MIN) is 2^31 interpreted unsigned. Products of the
+        // two maxima fit u64. This bound covers every partial sum.
+        maximum(p,X0,X3,X16);
+        maximum(p,X1,X4,X17);
+        constant(p,X9,0x7fff_ffff/depth);
+        p.seq(&[mul(X16,X16,X17),cmp_reg(X16,X9)]);p.guard(Cond::Hi);
+
+        p.put(add_imm(X2,X2,bias));
+        let top=p.words.len();
+        p.put(0x4f00_0407); // movi v7.4s,#0
+        let mut k=0;
+        while k<depth {
+            // Transpose four interleaved windows, one lane per output.
+            p.put(match step{1=>0x4c40_7800,2=>0x4c40_8800,3=>0x4c40_4800,_=>0x4c40_0800});
+            for i in 0..step{
+                p.put(0xbd40_0024|((k+i)<<10)); // ldr s4,[x1,#4*(k+i)]
+                p.put(0x6f84_0007|(i<<5)); // mla v7.4s,vi.4s,v4.s[0]
+            }
+            k+=step;
+            if k<depth{p.put(add_imm(X0,X0,step*4));}
+        }
+        let next=step*5;
+        if next>=depth{p.put(add_imm(X0,X0,(next-depth)*4));}
+        else{p.put(sub_imm(X0,X0,(depth-next)*4));}
+        if shift!=0{p.put(0x4f00_04e7|((64-shift)<<16));}
+        p.seq(&[0x0e61_28e7,0xfc00_8447,cmp_reg(X2,X5)]);p.repeat(top,Cond::Lo);
+        c.commit(p,n);Some(())
+    }
+}
+
+// Max absolute value of at least four i32s. Overlap the last vector
+// instead of loading past the allocated slice on short remainders.
+fn maximum(p:&mut Prefix,begin:u32,end:u32,out:u32) {
+    p.seq(&[mov_reg(X9,begin),sub_imm(X10,end,16),0x4f00_0407]);
+    let top=p.words.len();
+    p.seq(&[0x3cc1_0520,0x4ea0_b800,0x6ea0_64e7,cmp_reg(X9,X10)]);
+    p.repeat(top,Cond::Lo);
+    p.seq(&[0x3dc0_0140,0x4ea0_b800,0x6ea0_64e7,0x6eb0_a8e7,fmov_to_gpr(false,out,7)]);
+}

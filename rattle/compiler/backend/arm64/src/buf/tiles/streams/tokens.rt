@@ -1,0 +1,186 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Accelerate checked sentinel searches and radix accumulation. Preserve
+//! source-location writes by returning through the original loop header.
+use super::{CodeBuf,Scan,Prefix,ensure,SCRATCH};
+use crate::arm64::*;
+
+impl CodeBuf {
+    #[partial]
+    pub(super) fn token_loop(&self,top:usize,end:usize)->Option<Prefix>{
+        ensure(end.wrapping_sub(top)<=100)?;
+        let mut s=Scan{code:&self.words,pc:top,frame:self.frame,used:SCRATCH|0x100,
+            invariant:0,writes:Vec::new(),loads:Vec::new()};
+        let i=s.reg_at(5,5)?;
+        let op=s.bounds(i)?;
+        let n=(op>>16)&31;
+        ensure(op==mov_reg(0,n))?;
+        let expanded=s.word()?==mov_reg(X11,i);
+        if expanded{s.read()?;}
+        let base=(s.word()?>>5)&31;
+        s.stable(base)?;
+        let load=0x3860_6809|(base<<5)|(i<<16);
+        if expanded{s.seq(&[add_reg(X10,base,i),ldr_uoff(Width::B8,X9,X10,0)])?;}
+        else{s.take(load)?;}
+        let lo=s.limit(X9)?;ensure(lo<=255)?;
+        let mut p=Prefix::new();
+        // X9 and X1 are defined by the header on every edge, including
+        // bounds failure. Never look past the slice or into a frame spill.
+        p.put(cmp_reg(i,n));p.guard(Cond::Hs);
+        if s.word()?&15==Cond::Eq.code(){
+            s.cond(Cond::Eq)?;
+            s.next_index(i,i)?;
+            p.seq(&[sub_reg(X1,n,i),cmp_imm(X1,16)]);p.guard(Cond::Ls);
+            p.put(mov_reg(X9,n));p.separate(base,X9,X1);
+            p.seq(&[movz(X9,lo,0),0x4e01_0d21]);
+            let scan=p.words.len();
+            // SHRN packs four bits per compared byte. CLZ(0) = 64,
+            // so an empty mask advances by a full sixteen bytes.
+            p.seq(&[0x3ce0_6800|(i<<16)|(base<<5),0x6e21_8c03,0x0f0c_8463,
+                0x9e66_0069,0xdac0_0129,0xdac0_1129,lsr_imm(X9,X9,2),cmp_imm(X9,0)]);
+            p.guard(Cond::Eq);
+            p.seq(&[add_reg(i,i,X9),sub_imm(X0,i,1),cmp_imm(X9,16)]);p.guard(Cond::Ne);
+            p.seq(&[sub_reg(X1,n,i),cmp_imm(X1,16)]);p.repeat(scan,Cond::Hi);
+        }else{
+            ensure(!expanded)?;
+            s.cond(Cond::Lo)?;
+            s.take(cmp_reg(i,n))?;s.cond(Cond::Hs)?;s.take(load)?;
+            let hi=s.limit(X9)?;ensure(hi>=lo && hi<=255)?;s.cond(Cond::Hi)?;
+            let radix=s.imm(X1)?;ensure(radix>0)?;
+            let acc=s.reg_at(0,5)?;
+            s.seq(&[sxt(Width::B32,X0,acc),sxt(Width::B32,X1,X1),mul(X9,X0,X1),
+                sxt(Width::B32,X10,X9),cmp_reg(X9,X10),cset(X2,Cond::Ne),mov_reg(X0,X2)])?;
+            s.nz()?;s.take(ubfm64(acc,X9,0,31))?;
+            s.take(cmp_reg(i,n))?;s.cond(Cond::Hs)?;
+            s.seq(&[load,add_reg(X0,acc,X9)&0x7fff_ffff])?;
+            let t=s.dest()?;
+            s.seq(&[mov_reg(t,X0),sxt(Width::B32,X0,X0),sxt(Width::B32,X1,acc),cmp_reg(X0,X1),
+                cset(X8,Cond::Lt),movz(X1,0,0),sxt(Width::B32,X0,X9),sxt(Width::B32,X1,X1),
+                cmp_reg(X0,X1),cset(X0,Cond::Lt),mov_reg(X17,X0),cmp_reg(X8,X0)])?;
+            s.cond(Cond::Ne)?;
+            s.seq(&[sub_imm(X0,t,lo)&0x7fff_ffff,mov_reg(acc,X0),sxt(Width::B32,X0,X0),
+                sxt(Width::B32,X1,t),cmp_reg(X0,X1),cset(X0,Cond::Gt),cmp_imm(X0,0)])?;
+            s.cond(Cond::Ne)?;s.take(ubfm64(acc,acc,0,31))?;
+            s.next_index(i,i)?;
+            p.put(mov_reg(X9,n));p.separate(base,X9,X1);
+            // Admit only a nonnegative incoming value and preserve the
+            // pre-subtraction overflow check even at the last digit.
+            let scan=p.words.len();
+            p.seq(&[load,sub_imm(X1,X9,lo),cmp_imm(X1,hi-lo)]);p.guard(Cond::Hi);
+            super::dot::constant(&mut p,X1,(0x7fff_ffff-hi)/radix);
+            p.put(cmp_reg(acc,X1));p.guard(Cond::Hi);
+            p.seq(&[movz(X1,radix,0),0x9b01_2400|(acc<<5)|t,sub_imm(acc,t,lo),
+                sub_reg(X10,t,X9),movz(X2,0,0),movz(X8,0,0),movz(X17,0,0),
+                mov_reg(X0,i),add_imm(i,i,1),cmp_reg(i,n)]);
+            p.repeat(scan,Cond::Lo);
+        }
+        ensure(s.pc==end && s.disjoint())?;
+        for f in &self.fixups{ensure(f.word_idx.wrapping_add(1)<top || f.word_idx>end)?;}
+        for q in &self.patches{
+            let dst=self.labels.get(q.label).copied().flatten()?;
+            ensure(dst<top || dst>end || dst==top && (q.word_idx<top || q.word_idx>=end))?;
+        }
+        p.finish();Some(p)
+    }
+}
+
+// Streaming grouped sums. Accept all byte values allowed by the original
+// threshold (there need not be an upper digit test). Each successful
+// iteration commits its complete state. On a failed check, resume at the
+// first uncommitted byte so earlier buckets are never added twice.
+impl CodeBuf {
+    #[partial]
+    pub(super) fn grouped_numbers(&self,top:usize,end:usize)->Option<Prefix>{
+        ensure(end.wrapping_sub(top)>=60 && end.wrapping_sub(top)<=120)?;
+        let mut s=Scan{code:&self.words,pc:top,frame:self.frame,used:SCRATCH|0x100,
+            invariant:0,writes:Vec::new(),loads:Vec::new()};
+        let len=(s.word()?>>16)&31;s.stable(len)?;
+        let i=s.reg_at(1,5)?;
+        s.seq(&[mov_reg(X1,len),cmp_reg(i,len)])?;
+        s.cond(Cond::Hs)?;
+        let t=s.dest()?;
+        s.seq(&[mov_reg(t,i),add_imm(i,i,1),mov_reg(X1,len),cmp_reg(t,len)])?;
+        s.cond(Cond::Hs)?;
+        let addr=s.read()?;
+        let base=(addr>>5)&31;s.stable(base)?;
+        let bias=(addr>>10)&4095;
+        ensure(addr==add_imm(X10,base,bias))?;
+        let load=0x3860_6949|(t<<16);
+        s.take(load)?;
+        let lo=s.limit(X9)?;ensure(lo<=255)?;
+        let split=s.pc;
+        let sep=s.cond(Cond::Lo)?;
+        let radix=s.imm(X0)?;ensure(radix>0)?;
+        let acc=s.reg_at(0,16)?;
+        s.seq(&[0x9b20_7c09|(acc<<16),sxt(Width::B32,X10,X9),cmp_reg(X9,X10),
+            cset(X2,Cond::Ne),mov_reg(X0,X2)])?;
+        s.nz()?;
+        s.seq(&[ubfm64(acc,X9,0,31),cmp_reg(t,len)])?;s.cond(Cond::Hs)?;
+        s.seq(&[addr,load,add_reg(X0,acc,X9)&0x7fff_ffff,mov_reg(t,X0)])?;
+        s.checked_word_sum(acc,X9)?;
+        s.seq(&[sub_imm(X0,t,lo)&0x7fff_ffff,mov_reg(acc,X0),sxt(Width::B32,X0,X0),
+            sxt(Width::B32,X1,t),cmp_reg(X0,X1),cset(X0,Cond::Gt),cmp_imm(X0,0)])?;
+        s.cond(Cond::Ne)?;
+        s.take(ubfm64(acc,acc,0,31))?;
+        let again=s.pc;
+        s.take(b_rel((top as i64).wrapping_sub(again as i64)))?;
+        ensure(s.pc==sep)?;
+        let row=s.reg_at(5,5)?;
+        let cap=s.bounds(row)?;
+        let dst=s.stack(X10)?;
+        s.seq(&[0xb860_7949|(row<<16),add_reg(X0,X9,acc)&0x7fff_ffff])?;
+        let result=s.dest()?;s.take(mov_reg(result,X0))?;
+        s.seq(&[sxt(Width::B32,X0,X0),sxt(Width::B32,X1,X9),cmp_reg(X0,X1),cset(X17,Cond::Lt),
+           movz(X1,0,0),sxt(Width::B32,X0,acc),sxt(Width::B32,X1,X1),cmp_reg(X0,X1),
+           cset(X0,Cond::Lt),mov_reg(X8,X0),cmp_reg(X17,X0)])?;
+        s.cond(Cond::Ne)?;
+        ensure(s.stack(X10)?==dst)?;
+        s.seq(&[0xb820_7940|(row<<16)|result,movz(acc,0,0),cmp_reg(t,len)])?;
+        s.cond(Cond::Hs)?;
+        s.seq(&[addr,load])?;
+        let newline=s.limit(X9)?;ensure(newline<lo)?;
+        let same=s.pc;ensure(s.cond(Cond::Ne)?==top)?;
+        s.next_index(X0,row)?;
+        s.take(mov_reg(row,X0))?;
+        ensure(s.pc==end && s.disjoint())?;
+        for f in &self.fixups{ensure(f.word_idx.wrapping_add(1)<top || f.word_idx>end)?;}
+        for q in &self.patches{
+            let a=q.word_idx;
+            let b=self.labels.get(q.label).copied().flatten()?;
+            if top<b && b<=end || b==top && a>=top && a<end{
+                ensure((a==split && b==sep) || (b==top && (a==same || a==again)))?;
+            }
+        }
+        let mut p=Prefix::new();
+        p.save(&[X3,X4,X5,X11,X12,X16]);
+        p.put(cmp_reg(i,len));p.guard(Cond::Hs);
+        p.seq(&[lsr_imm(X4,acc,31),cmp_imm(X4,0)]);p.guard(Cond::Ne);
+        p.seq(&[cap|X5,lsr_imm(X4,X5,32),cmp_imm(X4,0)]);p.guard(Cond::Ne);
+        p.seq(&[dst|X11,lsl_imm(X4,X5,2)]);
+        p.separate(X11,X4,X3);
+        p.put(adds_imm(X12,base,bias));p.guard(Cond::Hs);
+        p.put(mov_reg(X16,len));p.separate(X12,X16,X3);
+        p.seq(&[cmp_reg(X12,X4),b_cond(Cond::Hs,3),cmp_reg(X11,X16)]);p.guard(Cond::Lo);
+        p.seq(&[movz(X3,radix,0),mov_reg(X10,X12)]);
+        super::dot::constant(&mut p,X16,(0x7fff_ffff-255)/radix);
+        let scan=p.words.len();
+        p.seq(&[0x3860_6949|(i<<16),cmp_imm(X9,lo)]);
+        let branch=p.words.len();p.put(NOP);
+        p.put(cmp_reg(acc,X16));p.guard(Cond::Hi);
+        p.seq(&[0x9b03_2400|(acc<<5)|t,sub_imm(acc,t,lo),movz(X2,0,0),movz(X8,0,0),movz(X0,0,0)]);
+        let done=p.words.len();p.put(NOP);
+        let emit=p.words.len();
+        p.put(cmp_reg(row,X5));p.guard(Cond::Hs);
+        p.seq(&[0xb860_7964|(row<<16),0x2b00_0084|(acc<<16)]);p.guard(Cond::Vs);
+        // Reproduce the two frame stores holding the bounds-check location.
+        p.seq(self.words.get(sep..sep.wrapping_add(4))?);
+        p.seq(&[mov_reg(result,X4),0xb820_7964|(row<<16),mov_reg(t,i),
+            movz(X17,0,0),movz(X8,0,0),movz(acc,0,0),
+            0x3860_6949|(i<<16),cmp_imm(X9,newline),add_imm(X4,row,1),
+            csel(row,X4,row,Cond::Eq),csel(X0,X4,XZR,Cond::Eq)]);
+        let next=p.words.len();
+        p.seq(&[add_imm(i,i,1),cmp_reg(i,len)]);p.repeat(scan,Cond::Lo);
+        *p.words.get_mut(branch)?=b_cond(Cond::Lo,emit.wrapping_sub(branch) as i64);
+        *p.words.get_mut(done)?=b_rel(next.wrapping_sub(done) as i64);
+        p.finish();Some(p)
+    }
+}

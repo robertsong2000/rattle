@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Keep signed 32-bit checks in the W registers. Only compact straight
+//! line sequences, retaining the original comparisons on both exits.
+use super::{BranchKind, CodeBuf};
+use crate::arm64::*;
+
+impl CodeBuf {
+    #[partial]
+    pub fn narrow_arithmetic(&mut self) {
+        let n=self.words.len();
+        if n>8192 || self.relocatable || self.variable_sp
+            || !self.words.iter().any(|&w|w==sxt(Width::B32,X0,X0))
+            || self.patches.iter().any(|p|matches!(p.kind,BranchKind::Adr(_)))
+            || self.words.iter().any(|&w|w&0x7c00_0000==0x1400_0000
+                || w&0xff00_0000==0x5400_0000 || w&0x7c00_0000==0x3400_0000
+                || w&0x1f00_0000==0x1000_0000 || w&0x3b00_0000==0x1800_0000) {return;}
+        let mut cut=vec![false;n];
+        for p in &self.patches {
+            if let Some(v)=cut.get_mut(p.word_idx) {*v=true;}
+            if let Some(Some(t))=self.labels.get(p.label) {
+                if let Some(v)=cut.get_mut(*t) {*v=true;}
+            }
+        }
+        for f in &self.fixups {
+            for pc in f.word_idx..f.word_idx.wrapping_add(2) {
+                if let Some(v)=cut.get_mut(pc) {*v=true;}
+            }
+        }
+        let live=self.trace_live();
+        let mut drop=vec![false;n];
+        let mut next=0usize;
+        for i in 0..n {
+            if i<next {continue;}
+            let end=i.wrapping_add(3);
+            let Some(&[a,b,c])=self.words.get(i..end) else {break;};
+            if a!=sxt(Width::B32,X0,X0) || b!=sxt(Width::B32,X1,(b>>5)&31)
+                || (i..end).any(|pc|cut.get(pc).copied().unwrap_or(true)) {continue;}
+            let rhs=(b>>5)&31;
+            if c==mul(X9,X0,X1) && live.get(end).copied().unwrap_or(u32::MAX)&3==0 {
+                // SMULL sign-extends both low words before the full product.
+                if let Some(v)=self.words.get_mut(i) {*v=0x9b20_7c00|(rhs<<16)|X9;}
+                for k in i.wrapping_add(1)..end {
+                    if let Some(t)=drop.get_mut(k) {*t=true;}
+                }
+                next=end;
+                continue;
+            }
+            let finish=i.wrapping_add(10);
+            let Some(&[d,e,f,g,h,j,k])=self.words.get(end..finish) else {continue;};
+            let sign=(f>>5)&31;
+            if c!=cmp_reg(X0,X1) || d!=cset(X8,Cond::Lt) || e!=movz(X1,0,0)
+                || f!=sxt(Width::B32,X0,sign) || matches!(sign,X0|X1|X8)
+                || g!=sxt(Width::B32,X1,X1) || h!=cmp_reg(X0,X1)
+                || j!=cset(X0,Cond::Lt) || k!=cmp_reg(X8,X0)
+                || (end..finish).any(|pc|cut.get(pc).copied().unwrap_or(true)) {continue;}
+            // A signed W comparison gives the same LT predicate. The sign
+            // test is just bit 31. Keep X1=0 and the last CMP (NZCV live).
+            let ops=[cmp_reg(X0,rhs)&0x7fff_ffff,d,e,ubfm64(X0,sign,31,31),k];
+            for (off,&w) in ops.iter().enumerate() {
+                if let Some(t)=self.words.get_mut(i.wrapping_add(off)) {*t=w;}
+            }
+            for pc in i.wrapping_add(ops.len())..finish {
+                if let Some(t)=drop.get_mut(pc) {*t=true;}
+            }
+            next=finish;
+        }
+        if next!=0 {self.compact(&drop);}
+    }
+}

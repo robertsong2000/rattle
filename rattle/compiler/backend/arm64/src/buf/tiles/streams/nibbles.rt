@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Signed low/high nibble reductions. Validate both streams and the
+//! arithmetic guards over the whole vector prefix before reading either.
+use super::{CodeBuf,Prefix,Scan,ensure};
+use crate::arm64::*;
+
+impl<'a> Scan<'a>{
+    pub(super) fn small_scale(&mut self,r:u32,d:u32)->Option<u32>{
+        let n=self.imm(X1)?;
+        ensure(n.is_power_of_two())?;
+        let k=n.trailing_zeros();
+        self.seq(&[lsl_imm(X9,r,k),umulh(X10,r,X1),cmp_imm(X10,0),mov_reg(d,X9)])?;
+        self.cond(Cond::Ne)?;Some(k)
+    }
+    fn joined_offset(&mut self,d:u32,t:u32)->Option<u32>{
+        self.seq(&[mvn_reg(X0,d),mov_reg(t,X0)])?;
+        let off=self.stack(X0)?;
+        self.take(cmp_reg(X0,t))?;self.cond(Cond::Hi)?;
+        self.take(off)?;Some(off)
+    }
+    fn sign_four(&mut self,t:u32)->Option<u32>{
+        // X0 is in [0,15]. XOR 8 followed by subtracting 8 always fits i32.
+        self.seq(&[0xd27d_0000,mov_reg(t,X0),0x5100_2000])?;
+        let slot=self.spill(X0,Width::B32)?;
+        self.seq(&[sxt(Width::B32,X0,X0),sxt(Width::B32,X1,t),cmp_reg(X0,X1),
+            cset(X0,Cond::Gt),cmp_imm(X0,0)])?;
+        self.cond(Cond::Ne)?;Some(slot)
+    }
+    #[partial]
+    fn signed_pairs(&mut self,end:usize)->Option<Prefix>{
+        let iv=self.stack(X0)?;let start=self.loads.pop()?;
+        self.writes.push((start,start+8));
+        let n=self.limit(X0)?;ensure(n>=3)?;
+        self.cond(Cond::Hs)?;self.take(iv|X9)?;
+        let i=self.dest()?;
+        self.seq(&[mov_reg(i,X9),add_imm(X0,X9,1),iv^0x0040_0000])?;
+        let block=self.stack(X0)?;
+        let d=self.code.get(self.pc+4)?&31;self.reg(d)?;
+        let k=self.small_scale(X0,d)?;
+        let t=self.code.get(self.pc+1)?&31;self.reg(t)?;
+        let bias=self.joined_offset(d,t)?;
+        self.seq(&[add_reg(d,X0,d),mvn_reg(X0,i),cmp_reg(d,X0)])?;
+        self.cond(Cond::Hi)?;self.take(add_reg(d,d,i))?;
+        let cap=self.span(d)?;
+        let bytes=self.stream_base_direct(d)?;
+        self.seq(&[mov_reg(d,X9),ubfm64(X0,X9,0,3)])?;
+        let lo=self.sign_four(t)?;
+        self.seq(&[sxt(Width::B32,X0,d),movz(X1,4,0),asrv(X0,X0,X1),ubfm64(X0,X0,0,31)])?;
+        let hi=self.sign_four(t)?;
+        let r=(self.code.get(self.pc+1)?>>5)&31;self.stable(r)?;
+        let mut scale=0;let mut length=0;let mut words=0;let mut acc=0;let mut tmp=0;
+        for pass in 0..2 {
+            let sh=self.small_scale(r,d)?;
+            let a=self.spill(d,Width::B64)?;
+            ensure(self.small_scale(i,d)?==1)?;
+            ensure(self.joined_offset(d,t)?==ldr_uoff(Width::B64,X0,SP,a))?;
+            self.loads.pop();
+            if pass==0{self.take(add_reg(d,X0,d))?;}
+            else{
+                self.seq(&[add_reg(X0,X0,d),mov_reg(d,X0)])?;
+                self.threshold(1)?;self.take(cmp_reg(X0,X1))?;
+                self.cond(Cond::Hi)?;self.take(add_imm(d,d,1))?;
+            }
+            let len=self.span(d)?;
+            if pass!=0{self.take(mov_reg(X11,d))?;}
+            let q=(self.word()?>>5)&31;self.stable(q)?;
+            self.seq(&[0xb860_7800|(d<<16)|(q<<5)|t,ldr_uoff(Width::B32,X0,SP,if pass==0{lo}else{hi}),
+                sxt(Width::B32,X0,X0),scvtf(true,false,0,X0),fmov_to_gpr(false,X0,0),
+                fmov_from_gpr(false,0,t),fmov_from_gpr(false,1,X0),fmul(false,0,0,1),
+                fmov_to_gpr(false,X0,0),mov_reg(t,X0)])?;
+            if pass==0 {
+                scale=sh;length=len;words=q;acc=(self.word()?>>10)&4095;
+                ensure((acc as u64)*4+4<=self.frame)?;
+                self.writes.push((acc as u64*4,acc as u64*4+4));
+            }else{ensure(sh==scale && length==len && q==words)?;}
+            self.seq(&[ldr_uoff(Width::B32,X0,SP,if pass==0{acc}else{tmp}),
+                fmov_from_gpr(false,0,X0),fmov_from_gpr(false,1,t),fadd(false,0,0,1),fmov_to_gpr(false,X0,0)])?;
+            if pass==0{tmp=self.spill(X0,Width::B32)?;}
+            self.take(str_uoff(Width::B32,X0,SP,acc))?;
+        }
+        ensure(self.pc==end && self.disjoint())?;
+        let count=(n-1)&!1;
+        let mut p=Prefix::new();
+        p.save(&[X0,X1,X2,X3,X4,X5,X9,X10,X11,X12]);
+        p.seq(&[iv,cmp_imm(X0,0)]);p.guard(Cond::Ne);
+        p.seq(&[block,bias|X1,lsr_imm(X9,X0,54-k),cmp_imm(X9,0)]);p.guard(Cond::Ne);
+        p.seq(&[lsr_imm(X9,X1,54),cmp_imm(X9,0)]);p.guard(Cond::Ne);
+        p.seq(&[add_reg(X2,X1,X0)|(k<<10),add_imm(X2,X2,count),cap|X3,cmp_reg(X2,X3)]);
+        p.guard(Cond::Hi);p.separate(bytes,X2,X9);p.put(sub_imm(X0,X2,count));
+        p.seq(&[lsr_imm(X9,r,52-scale),cmp_imm(X9,0)]);p.guard(Cond::Ne);
+        p.seq(&[lsl_imm(X2,r,scale),movz(X5,2*count,0),add_reg(X2,X2,X5),
+            length|X3,cmp_reg(X2,X3)]);p.guard(Cond::Hi);
+        p.put(lsl_imm(X2,X2,2));p.separate(words,X2,X9);
+        p.seq(&[sub_reg(X1,X2,X5)|(2<<10),movz(X12,count/2,0),ldr_uoff(Width::B32,X9,SP,acc),
+            fmov_from_gpr(false,2,X9)]);
+        let body=p.words.len();
+        // Interleave signed low/high halves, widen to FP32 and preserve
+        // the original multiplication operands and scalar addition order.
+        p.seq(&[0x7c40_2400,0x3cc1_0421,0x0f0c_5403,0x0e00_3860,0x0f0c_0400,
+            0x0f08_a400,0x0f10_a400,0x4e21_d800,0x6e20_dc20,0x5e0c_0403,0x5e14_0404,0x5e1c_0405,
+            fadd(false,2,2,0),fadd(false,2,2,3),fadd(false,2,2,4),fadd(false,2,2,5),
+            subs_imm(X12,X12,1)]);
+        p.repeat(body,Cond::Ne);
+        p.seq(&[fmov_to_gpr(false,X0,2),str_uoff(Width::B32,X0,SP,acc),movz(X0,count,0),iv^0x0040_0000]);
+        p.finish();Some(p)
+    }
+    pub(super) fn stream_base_direct(&mut self,d:u32)->Option<u32>{
+        let r=(self.word()?>>5)&31;self.stable(r)?;
+        self.take(0x3860_6800|(d<<16)|(r<<5)|X9)?;Some(r)
+    }
+}
+impl CodeBuf {
+    #[partial]
+    pub(super) fn nibble_dot(&self,top:usize,end:usize)->Option<Prefix>{
+        ensure(end>=top+90 && end<=top+190 && !self.variable_sp &&
+            !self.fixups.iter().any(|f|f.word_idx.wrapping_add(1)>=top && f.word_idx<=end)
+            && !self.patches.iter().any(|q|matches!(self.labels.get(q.label),Some(Some(d)) if *d>top && *d<=end || (*d==top && q.word_idx>=top && q.word_idx<end))))?;
+        let mut s=Scan{code:&self.words,pc:top,frame:self.frame,used:0x1e3f,invariant:0,writes:Vec::new(),loads:Vec::new()};
+        s.signed_pairs(end)
+    }
+}

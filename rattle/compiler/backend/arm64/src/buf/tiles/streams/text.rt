@@ -1,0 +1,240 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Fold short equality comparisons and runs of ordinary bytes. No delimiters,
+//! radix, field names or lengths are assumed. Recreate the final successful
+//! iteration before entering the original loop at the first unusual byte.
+use super::{Scan,Prefix,ensure};
+use crate::arm64::*;
+
+impl<'a> Scan<'a> {
+    // The preceding immediate is a hint only. Check the byte count at runtime.
+    // First and last loads cover all bytes, overlap is harmless for equality.
+    // On a mismatch retry bytewise to retain lexicographic ordering.
+    fn short_equal(&mut self,out:&mut Prefix)->Option<usize> {
+        let hint=*self.code.get(self.pc.checked_sub(7)?)?;
+        let n=(hint>>10)&4095;
+        ensure(n>=2 && n<=16 && hint==cmp_imm(X0,n))?;
+        self.seq(&[cbz(X12,14),ldr_uoff(Width::B8,X9,X10,0),ldr_uoff(Width::B8,X14,X11,0),
+            cmp_reg(X9,X14),b_cond(Cond::Ne,5),add_imm(X10,X10,1),add_imm(X11,X11,1),
+            sub_imm(X12,X12,1)])?;
+        let w=if n>=8 {Width::B64} else if n>=4 {Width::B32} else {Width::B16};
+        let tail=n.wrapping_sub(w.bytes() as u32);
+        // Preserve NZCV on a zero-length compare.
+        out.bypass(cbz(X12,0));
+        out.put(cmp_imm(X12,n));out.guard(Cond::Ne);
+        out.seq(&[ldr_uoff(w,X9,X10,0),ldr_uoff(w,X14,X11,0),cmp_reg(X9,X14)]);
+        out.guard(Cond::Ne);
+        if tail!=0 {
+            out.seq(&[ldur(w,X9,X10,tail as i64),ldur(w,X14,X11,tail as i64),cmp_reg(X9,X14)]);
+            out.guard(Cond::Ne);
+        }
+        out.seq(&[lsr_imm(X9,X9,(w.bytes() as u32).wrapping_sub(1).wrapping_mul(8)),
+            mov_reg(X14,X9),add_imm(X10,X10,n),add_imm(X11,X11,n),movz(X12,0,0)]);
+        Some(usize::MAX)
+    }
+    fn read_byte(&mut self,idx:u32,addr:u32,long:bool)->Option<()> {
+        self.take(addr)?;
+        if long {
+            self.seq(&[mov_reg(X11,idx),add_reg(X10,X10,idx),ldr_uoff(Width::B8,X9,X10,0)])
+        } else {self.take(0x3860_6949|(idx<<16))}
+    }
+    fn acc_slot(&mut self)->Option<u32> {
+        let w=self.read()?;let k=(w>>10)&4095;
+        ensure(w==ldr_uoff(Width::B32,X0,SP,k))?;Some(k)
+    }
+    pub(super) fn signed_sum(&mut self,temp:u32,sign:u32)->Option<()> {
+        self.seq(&[sxt(Width::B32,X0,X0),sxt(Width::B32,X1,temp),cmp_reg(X0,X1),
+            cset(X8,Cond::Lt),movz(X1,0,0),sxt(Width::B32,X0,sign),sxt(Width::B32,X1,X1),
+            cmp_reg(X0,X1),cset(X0,Cond::Lt),mov_reg(X17,X0),cmp_reg(X8,X0)])?;
+        self.cond(Cond::Ne)?;Some(())
+    }
+    #[partial]
+    pub(super) fn text(&mut self,out:&mut Prefix)->Option<usize> {
+        if self.word()?==cbz(X12,14) {return self.short_equal(out);}
+        ensure(self.word()?&0xffc0_03e0==str_uoff(Width::B64,0,SP,0))?;
+        self.used|=1u32<<X8;
+        let first=self.pc;
+        let index=self.reg_at(5,5)?;
+        let bound=self.bounds(index)?;
+        let addr=self.word()?;
+        let base=(addr>>5)&31;self.stable(base)?;
+        let bias=(addr>>10)&4095;
+        ensure(addr==add_imm(X10,base,bias))?;
+        self.read_byte(index,addr,true)?;
+        let a=self.imm(X1)?;
+        ensure(a<=255)?;self.take(cmp_imm(X9,a))?;
+        let digits=self.word()?&15==Cond::Lo.code();
+        self.cond(if digits {Cond::Lo}else{Cond::Eq})?;
+        let second=self.pc;
+        ensure(self.bounds(index)?==bound)?;
+        self.read_byte(index,addr,digits)?;
+        let mut escape=0;
+        let mut escaped=0;
+        let mut temp=0;
+        let mut third=0;
+        let mut value=0;
+        let mut product=0;
+        let mut spill=0;
+        let mut flag=0;
+        let mut radix=0;
+        let mut b=0;
+        let mut slot=0;
+        if digits {
+            b=self.imm(X1)?;
+            ensure(b>=a && b<=255)?;
+            self.take(cmp_imm(X9,b))?;self.cond(Cond::Hi)?;
+            slot=self.acc_slot()?;
+            radix=self.imm(X1)?;ensure(radix>=1)?;
+            self.seq(&[0x9b21_7c09,sxt(Width::B32,X10,X9),cmp_reg(X9,X10),
+                cset(X2,Cond::Ne),ubfm64(X0,X9,0,31)])?;
+            let tmp=self.spill(X0,Width::B32)?;spill=tmp;flag=self.spill(X2,Width::B8)?;
+            self.take(mov_reg(X0,X2))?;self.nz()?;
+            let mul=self.dest()?;product=mul;
+            self.take(ldr_uoff(Width::B32,mul,SP,tmp))?;
+            third=self.pc;ensure(self.bounds(index)?==bound)?;self.read_byte(index,addr,false)?;
+            let v=self.dest()?;value=v;
+            self.seq(&[mov_reg(v,X9),cmp_imm(X9,a)])?;self.cond(Cond::Lo)?;
+            self.seq(&[sub_imm(X0,v,a),ubfm64(X0,X0,0,7),mov_reg(X17,X0),
+                add_reg(X0,mul,X0)&0x7fff_ffff,mov_reg(v,X0)])?;
+            self.signed_sum(mul,X17)?;
+            ensure(self.spill(v,Width::B32)?==slot)?;
+        } else {
+            b=self.limit(X9)?;ensure(b<=255)?;
+            let next=self.cond(Cond::Ne)?;
+            ensure(next>=self.pc && next<self.code.len())?;
+            // Decode only a two-way escape whose alternatives both join
+            // the ordinary accumulator. All other forms stay scalar.
+            self.next_index(X0,index)?;
+            temp=self.dest()?;
+            self.seq(&[mov_reg(temp,X0),mov_reg(index,X0)])?;
+            escape=self.pc;
+            ensure(self.bounds(temp)?==bound)?;self.read_byte(temp,addr,false)?;
+            self.take(cmp_imm(X9,a))?;ensure(self.cond(Cond::Eq)?==next)?;
+            escaped=self.pc;
+            ensure(self.bounds(temp)?==bound)?;self.read_byte(temp,addr,true)?;
+            self.seq(&[movz(X1,b,0),cmp_imm(X9,b)])?;self.cond(Cond::Ne)?;
+            ensure(self.pc==next)?;
+            third=self.pc;ensure(self.bounds(index)?==bound)?;self.read_byte(index,addr,false)?;
+            slot=self.acc_slot()?;
+            self.take(add_reg(X0,X0,X9)&0x7fff_ffff)?;
+            let v=temp;value=v;
+            self.seq(&[mov_reg(v,X0),ldr_uoff(Width::B32,X1,SP,slot)])?;
+            self.signed_sum(X1,X9)?;
+            ensure(self.spill(v,Width::B32)?==slot)?;
+        }
+        self.next_index(X0,index)?;self.take(mov_reg(index,X0))?;
+        // Even in the presence of cold control flow these three records
+        // are sufficient: the ordinary path writes no other metadata.
+        ensure(first<second && second<third)?;
+        out.save(&[X0,X2,X10,X11,X12]);
+        out.seq(&[bound|X0,cmp_reg(index,X0)]);out.guard(Cond::Hs);
+        out.seq(&[lsr_imm(X9,base,56),cmp_imm(X9,0)]);out.guard(Cond::Ne);
+        out.seq(&[add_imm(X1,base,bias),mov_reg(X10,X0)]);
+        out.separate(X1,X10,X9);
+        out.seq(&[ldr_uoff(Width::B32,X9,SP,slot),lsr_imm(X10,X9,31),cmp_imm(X10,0)]);
+        out.guard(Cond::Ne);
+        out.put(mov_reg(X10,index));
+        if digits {
+            // Fold four consecutive decimal digits when both the byte
+            // range and the entire accumulated value have been checked.
+            if a==48 && b==57 && radix==10 {
+                out.seq(&[sub_reg(X11,X0,X10),cmp_imm(X11,4),b_cond(Cond::Lo,26),
+                    0xb86a_682b,0x3204_c7ec,0x4b0c_0162,0x2a02_016b,0x7201_c17f,
+                    b_cond(Cond::Ne,20),0x528e_cecc,0x72ae_cecc,0x0b0c_004b,
+                    0x7201_c17f,b_cond(Cond::Ne,15),0x5308_7c4b,movz(X12,10,0),
+                    0x1b0c_2c42,0x1200_9c42,0x5310_7c4b,0x1200_1c42,movz(X12,100,0),
+                    0x9b0c_2c42,movz(X12,10000,0),0x9b0c_0922,lsr_imm(X11,X2,31),
+                    cbnz(X11,3),mov_reg(X9,X2),add_imm(X10,X10,4)]);
+            }
+            out.seq(&[movz(X12,radix,0),cmp_reg(X10,X0),b_cond(Cond::Hs,12)]);
+        }
+        else {
+            // Probe eight bytes first. On a full block switch to sixteen
+            // bytes per iteration. Always leave a byte for the checked
+            // delimiter path, including on inputs without a terminator.
+            out.seq(&[movz(X11,a,0),0x4e01_0d61,movz(X11,b,0),0x4e01_0d62]);
+            let bulk=out.words.len();
+            out.seq(&[sub_reg(X11,X0,X10),cmp_imm(X11,8),NOP,
+                0xfc6a_6820,0x2e21_8c03,0x2e22_8c04,0x0ea4_1c63,
+                fmov_to_gpr(true,X11,3),0x2e30_3805,NOP,
+                0x0e02_3ca2,add_reg(X2,X9,X2),lsr_imm(X11,X2,31),NOP,
+                mov_reg(X9,X2),add_imm(X10,X10,8)]);
+            let wide=out.words.len();
+            out.seq(&[sub_reg(X11,X0,X10),cmp_imm(X11,16)]);
+            out.repeat(bulk,Cond::Ls);
+            out.seq(&[0x3cea_6820,0x6e21_8c03,0x6e22_8c04,0x4ea4_1c63,0x0f0c_8463,
+                0x6e30_3805,fmov_to_gpr(true,X11,3)]);
+            out.put(cbnz(X11,(bulk as i64).wrapping_sub(out.words.len() as i64)));
+            out.seq(&[0x0e02_3ca2,add_reg(X2,X9,X2),lsr_imm(X11,X2,31),NOP,
+                mov_reg(X9,X2),add_imm(X10,X10,16)]);
+            out.put(b_rel((wide as i64).wrapping_sub(out.words.len() as i64)));
+            // The partial block contains a nonzero match mask. Keep
+            // (mask-1)&~mask in NEON, and count its bytes independently.
+            let partial_at=out.words.len();
+            let test=bulk.wrapping_add(9);
+            *out.words.get_mut(test)?=cbnz(X11,partial_at.wrapping_sub(test) as i64);
+            out.seq(&[0x0f07_e7e5,0x5ee5_8466,0x0e63_1cc6,0x0e26_1c00,
+                0xdac0_016b,0xdac0_116b,0x2e30_3805,0x0e02_3ca2,
+                add_reg(X2,X9,X2),lsr_imm(X12,X2,31),cbnz(X12,3),mov_reg(X9,X2),0x8b4b_0d4a]);
+            let scalar=out.words.len();
+            let tail=bulk.wrapping_add(2);
+            *out.words.get_mut(tail)?=b_cond(Cond::Ls,scalar.wrapping_sub(tail) as i64);
+            for site in [bulk.wrapping_add(13),wide.wrapping_add(14)] {
+                *out.words.get_mut(site)?=cbnz(X11,scalar.wrapping_sub(site) as i64);
+            }
+        }
+        let mut special=0;
+        let mut resume=0;
+        if !digits {
+            // A zero mask is already handled by the vector loop. The
+            // escaped edge only consumes pairs with a following byte.
+            resume=out.words.len();out.put(NOP);
+            special=out.words.len();
+            out.seq(&[sub_reg(X12,X0,X10),cmp_imm(X12,3),NOP,
+                add_imm(X12,X10,1),0x386c_682b,cmp_imm(X11,a),b_cond(Cond::Eq,3),
+                cmp_imm(X11,b),NOP,add_reg(X2,X9,X11),lsr_imm(X12,X2,31),NOP,
+                mov_reg(X9,X2),add_imm(X10,X10,2)]);
+            // Preserve both panic locations only when visited. X12 is
+            // saved and unused between ordinary-byte iterations.
+            for site in [escape,escaped] {
+                if site==escaped {out.seq(&[cmp_imm(X11,a),b_cond(Cond::Eq,5)]);}
+                out.put(*self.code.get(site)?);
+                for n in 1..4 {out.put((*self.code.get(site.wrapping_add(n))?&!31u32)|X12);}
+            }
+        }
+        let top=out.words.len();
+        if !digits {
+            *out.words.get_mut(resume)?=b_rel(top.wrapping_sub(resume) as i64);
+            let done=top.wrapping_add(12);
+            for (i,c) in [(2,Cond::Lo),(8,Cond::Ne)] {
+                let site=special.wrapping_add(i);
+                *out.words.get_mut(site)?=b_cond(c,done.wrapping_sub(site) as i64);
+            }
+            let site=special.wrapping_add(11);
+            *out.words.get_mut(site)?=cbnz(X12,done.wrapping_sub(site) as i64);
+        }
+        out.put(0x386a_682b);
+        if digits {
+            out.seq(&[sub_imm(X11,X11,a),cmp_imm(X11,b.wrapping_sub(a)),
+                b_cond(Cond::Hi,8),0x9b0c_2d22]);
+        } else {
+            out.seq(&[cmp_imm(X11,a),b_cond(Cond::Eq,10),cmp_imm(X11,b),b_cond(Cond::Eq,(special as i64).wrapping_sub(top.wrapping_add(4) as i64)),
+                add_reg(X2,X9,X11)]);
+        }
+        out.seq(&[lsr_imm(X11,X2,31),cbnz(X11,5),mov_reg(X9,X2),
+            add_imm(X10,X10,1),cmp_reg(X10,X0)]);
+        out.repeat(top,Cond::Lo);
+        out.put(cmp_reg(X10,index));out.guard(Cond::Eq);
+        out.seq(&[mov_reg(index,X10),mov_reg(X0,X10),sub_imm(X11,X10,1),mov_reg(X10,X1),
+            mov_reg(value,X9),str_uoff(Width::B32,X9,SP,slot),movz(X8,0,0),movz(X17,0,0)]);
+        if digits {
+            out.seq(&[0x386b_6822,sub_imm(X2,X2,a),sub_reg(product,X9,X2),
+                str_uoff(Width::B32,product,SP,spill),movz(X2,0,0),
+                str_uoff(Width::B8,X2,SP,flag)]);
+        } else {out.put(fmov_to_gpr(true,X2,17));}
+        for site in [second,third] {
+            for pos in site..site.wrapping_add(4) {out.put(*self.code.get(pos)?);}
+        }
+        out.seq(&[fmov_to_gpr(true,X12,20),b_rel(6)]);
+        Some(usize::MAX)
+    }
+}

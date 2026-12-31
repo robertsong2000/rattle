@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Batch a checked little-endian byte join followed by a word append.
+//! Enter from the latch, after any capacity change. Always leave one
+//! complete scalar iteration to reproduce the temporaries and flags.
+use super::{Scan,Prefix,CodeBuf,ensure};
+use crate::arm64::*;
+
+impl<'a> Scan<'a> {
+    fn scratch_byte(&mut self)->Option<u32>{
+        let w=self.read()?;let k=(w>>10)&4095;
+        ensure(k>0 && k as u64<=self.frame && w==sub_imm(X15,FP,k))?;
+        let at=self.frame-k as u64;
+        self.writes.push((at,at+1));Some(k)
+    }
+    #[partial]
+    pub(super) fn threshold(&mut self,k:u32)->Option<()>{
+        if self.word()?==movn(X1,k,0){return self.take(movn(X1,k,0));}
+        if k==2 {self.seq(&[movz(X1,65533,0),movk(X1,65535,1)])?;}
+        else{self.take(if k==1{0xb27f_7be1}else{0xb27e_77e1})?;}
+        self.seq(&[movk(X1,65535,2),movk(X1,65535,3)])
+    }
+    #[partial]
+    fn parse_pack(&mut self,end:usize)->Option<Prefix>{
+        let bound=if self.word()?&0xffc0_03ff==ldr_uoff(Width::B64,X1,SP,0){Some(self.stack(X1)?)}else{None};
+        let c=self.read()?;let i=self.reg((c>>5)&31)?;let limit=(c>>16)&31;
+        ensure(c==cmp_reg(i,limit))?;
+        let bound=if let Some(w)=bound{ensure(limit==X1)?;w}else{self.stable(limit)?};
+        self.cond(Cond::Hs)?;
+        let j=self.dest()?;
+        self.seq(&[mov_reg(j,i),add_imm(i,i,1),movz(X1,4,0),lsl_imm(X9,j,2),
+            umulh(X10,j,X1),cmp_imm(X10,0)])?;
+        let off=self.dest()?;self.take(mov_reg(off,X9))?;
+        self.cond(Cond::Ne)?;
+        let a=self.dest()?;let meta=(self.word()?>>5)&31;self.stable(meta)?;
+        self.take(ldr_uoff(Width::B64,a,meta,0))?;
+        let b=self.dest()?;
+        self.seq(&[ldr_uoff(Width::B64,b,meta,2),cmp_reg(off,b)])?;
+        self.cond(Cond::Hs)?;
+        self.take(0x3860_6800|(off<<16)|(a<<5)|X9)?;
+        let mut dep=Vec::new();
+        dep.push(self.scratch_byte()?);self.take(str_uoff(Width::B8,X9,X15,0))?;
+        let n=(self.code.get(self.pc+1)?&31) as u32;self.reg(n)?;
+        for k in 1..4 {
+            self.seq(&[ldr_uoff(Width::B64,b,meta,0),ldr_uoff(Width::B64,n,meta,2),mov_reg(X0,off)])?;
+            self.threshold(k)?;self.take(cmp_reg(X0,X1))?;self.cond(Cond::Hi)?;
+            self.seq(&[add_imm(a,off,k),cmp_reg(a,n)])?;self.cond(Cond::Hs)?;
+            self.take(0x3860_6800|(a<<16)|(b<<5)|if k==3{j}else{X9})?;
+            if k<3 {dep.push(self.scratch_byte()?);self.take(str_uoff(Width::B8,X9,X15,0))?;}
+        }
+        let mut lane=0;
+        for (k,&d) in dep.iter().enumerate() {
+            self.seq(&[sub_imm(X15,FP,d),ldr_uoff(Width::B8,X9,X15,0)])?;
+            let v=self.scratch_byte()?;
+            if k==0 {lane=v;}
+            ensure(lane==v+k as u32)?;
+            self.take(str_uoff(Width::B8,X9,X15,0))?;
+        }
+        ensure(self.scratch_byte()?+3==lane && (self.frame-lane as u64)&3==0)?;
+        self.take(str_uoff(Width::B8,j,X15,0))?;
+        let packed=(self.frame-lane as u64)>>2;
+        ensure(packed<4096)?;
+        self.seq(&[ldr_uoff(Width::B32,b,SP,packed as u32),movz(X9,1,0),cmp_imm(X9,1)])?;
+        // The constant endian test skips the byte-swap call on this path.
+        let src=if self.word()?&0xff00_001f==b_cond(Cond::Eq,0) {
+            self.pc=self.cond(Cond::Eq)?;b
+        }else{
+            self.cond(Cond::Ne)?;self.take(mov_reg(j,b))?;
+            let w=self.read()?;ensure(w&0xfc00_0000==b_rel(0))?;
+            self.pc=self.pc.wrapping_sub(1).wrapping_add((w&0x03ff_ffff) as usize);j
+        };
+        self.take(ubfm64(off,src,0,31))?;
+        let cap=self.stack(X1)?;
+        let used=self.reg((self.word()?>>5)&31)?;
+        self.take(cmp_reg(used,X1))?;
+        self.pc=self.cond(Cond::Ne)?;
+        let dst=if self.word()?&0xffc0_03ff==ldr_uoff(Width::B64,X10,SP,0){self.stack(X10)?}
+            else {self.stable((self.word()?>>5)&31)?};
+        let ptr=if dst==mov_reg(X0,(dst>>16)&31){(dst>>16)&31}else{X10};
+        self.seq(&[0xb820_7800|(used<<16)|(ptr<<5)|off,add_imm(used,used,1)])?;
+        ensure(self.pc==end && self.disjoint())?;
+        let mut p=Prefix::new();p.save(&[X0,X1,X2,X3,X4,X5,X9,X10,X11,X12]);
+        p.seq(&[bound|X2,cap|X3,cmp_reg(X2,i)]);p.guard(Cond::Ls);
+        p.put(cmp_reg(X3,used));p.guard(Cond::Ls);
+        for r in [X2,X3,meta] {p.seq(&[lsr_imm(X9,r,53),cmp_imm(X9,0)]);p.guard(Cond::Ne);}
+        p.seq(&[sub_reg(X4,X2,i),sub_reg(X5,X3,used),cmp_reg(X4,X5),csel(X4,X4,X5,Cond::Lo),
+            cmp_imm(X4,9)]);p.guard(Cond::Lo);
+        p.seq(&[sub_imm(X4,X4,1),lsr_imm(X4,X4,3),lsl_imm(X5,X4,3),
+            add_reg(X2,i,X5),add_reg(X3,used,X5),lsl_imm(X2,X2,2),lsl_imm(X3,X3,2)]);
+        // The descriptor may itself be in this frame, but the join's
+        // temporary bytes must never touch it.
+        p.put(add_imm(X12,meta,24));
+        for d in self.writes.iter() {
+            p.seq(&[sub_imm(X9,FP,(self.frame-d.0) as u32),cmp_reg(X9,meta),b_cond(Cond::Lo,3),cmp_reg(X9,X12)]);
+            p.guard(Cond::Lo);
+        }
+        p.seq(&[ldr_uoff(Width::B64,X0,meta,0),ldr_uoff(Width::B64,X9,meta,2),cmp_reg(X2,X9)]);
+        p.guard(Cond::Hi);
+        p.put(dst|X1);p.separate(X0,X2,X9);p.separate(X1,X3,X9);
+        p.seq(&[add_reg(X0,X0,i)|(2<<10),add_reg(X1,X1,used)|(2<<10),
+            cmp_reg(X0,X3),b_cond(Cond::Hs,3),cmp_reg(X1,X2)]);p.guard(Cond::Lo);
+        p.seq(&[cmp_reg(meta,X3),b_cond(Cond::Hs,3),cmp_reg(X1,X12)]);p.guard(Cond::Lo);
+        let body=p.words.len();
+        p.seq(&[0xacc1_0400,0xac81_0420,subs_imm(X4,X4,1)]);p.repeat(body,Cond::Ne);
+        p.seq(&[add_reg(i,i,X5),add_reg(used,used,X5)]);
+        p.finish();Some(p)
+    }
+}
+impl CodeBuf {
+    #[partial]
+    pub(super) fn pack_words(&self,top:usize,end:usize)->Option<Prefix>{
+        ensure(end>top+64 && end<=top+180 && self.frame>=16 && !self.variable_sp)?;
+        let mut s=Scan{code:&self.words,pc:top,frame:self.frame,used:0x9e3f,invariant:0,writes:Vec::new(),loads:Vec::new()};
+        s.parse_pack(end)
+    }
+}

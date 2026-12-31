@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Inverse of pack: serialize words to a growable byte buffer. Match the
+//! complete successful append path, including its fixed-size copy and
+//! loop-carried destinations. Growth, overlaps and tails stay scalar.
+use super::{Scan,Prefix,CodeBuf,ensure};
+use crate::arm64::*;
+
+impl<'a> Scan<'a> {
+    fn far_slot(&mut self,r:u32)->Option<u64>{
+        let a=(self.word()?>>10)&4095;
+        self.take(sub_imm12(X9,FP,a))?;
+        let b=(self.word()?>>10)&4095;
+        self.take(sub_imm(r,X9,b))?;
+        let d=((a<<12)+b) as u64;
+        ensure(d>=4 && d<=self.frame)?;Some(self.frame-d)
+    }
+    fn forward(&mut self)->Option<()>{
+        let op=self.read()?;ensure(op&0xfc00_0000==b_rel(0))?;
+        self.pc=self.pc.wrapping_sub(1).wrapping_add((op&0x03ff_ffff) as usize);Some(())
+    }
+    fn array_operand(&mut self)->Option<(u32,u32)>{
+        if self.word()?&0xffc0_03ff==ldr_uoff(Width::B64,X10,SP,0) {
+            return Some((self.stack(X10)?,X10));
+        }
+        let r=(self.word()?>>5)&31;Some((self.stable(r)?,r))
+    }
+    #[partial]
+    fn parse_unpack(&mut self,end:usize)->Option<Prefix>{
+        let iv=self.stack(X0)?;
+        let ivoff=self.loads.pop()?;
+        self.writes.push((ivoff,ivoff+8));
+        let bound=self.input(X1)?;
+        let r=(self.word()?>>16)&31;
+        ensure(r==X1 || bound==mov_reg(X0,r))?;
+        self.take(cmp_reg(X0,r))?;self.cond(Cond::Hs)?;
+        self.take(iv|X9)?;
+        let idx=self.dest()?;
+        self.seq(&[mov_reg(idx,X9),add_imm(X0,X9,1),iv^0x0040_0000])?;
+        let tmp=self.far_slot(X9)?;self.writes.push((tmp,tmp+4));
+        let address=self.spill(X9,Width::B64)?;
+        if self.word()?&0xffc0_03e0==str_uoff(Width::B64,X0,SP,0){
+            let h=self.word()?&31;self.stable(h)?;self.spill(h,Width::B64)?;
+            self.imm(X9)?;ensure(self.read()?&0xffe0_001f==movk(X9,0,2))?;
+            self.spill(X9,Width::B64)?;
+        }
+        let length=if self.word()?==cmp_reg(idx,(self.word()?>>16)&31) {
+            self.stable((self.word()?>>16)&31)?
+        }else{self.input(X1)?};
+        let r=(self.word()?>>16)&31;
+        ensure(r==X1 || length==mov_reg(X0,r))?;
+        self.take(cmp_reg(idx,r))?;self.cond(Cond::Hs)?;
+        let (source,base)=self.array_operand()?;
+        let val=self.dest()?;self.take(0xb860_7800|(idx<<16)|(base<<5)|val)?;
+        let addr=self.code.get(self.pc+1)?&31;self.reg(addr)?;
+        let scratch=self.far_slot(addr)?;self.writes.push((scratch,scratch+4));
+        self.seq(&[movz(X9,0,0),0xaa09_2129,0xaa09_4129])?;
+        let z=self.dest()?;
+        self.seq(&[ubfm64(z,X9,0,31),str_uoff(Width::B32,z,addr,0),str_uoff(Width::B32,val,addr,0),
+                   ldr_uoff(Width::B32,X9,addr,0)])?;
+        if self.word()?==mov_reg(z,X9){self.read()?;}
+        let slot=ldr_uoff(Width::B64,X0,SP,address);
+        self.seq(&[slot|X10,str_uoff(Width::B32,X9,X10,0)])?;
+        let dest=self.dest()?;
+        let output=self.input(dest)?;
+        let cap=(self.word()?>>16)&31;self.reg(cap)?;
+        self.take(mov_reg(idx,cap))?;
+        let len=(self.word()?>>16)&31;self.reg(len)?;
+        self.seq(&[sub_reg(X0,cap,len),cmp_imm(X0,4)])?;
+        self.pc=self.cond(Cond::Hs)?;
+        self.take(add_imm(X4,len,4))?;
+        self.far_slot(X9)?;
+        self.seq(&[mov_reg(X11,len),add_reg(val,dest,len),sub_reg(X0,X4,len)])?;
+        let t=self.word()?&31;ensure(t==z || t==addr)?;
+        self.seq(&[mov_reg(t,X0),movz(X1,4,0),cmp_imm(X0,4)])?;
+        self.pc=self.cond(Cond::Eq)?;
+        self.seq(&[mov_reg(X10,val),slot|X11,mov_reg(X12,t),cmp_imm(t,4)])?;
+        self.cond(Cond::Ne)?;self.seq(&[sub_reg(X9,val,X11),cmp_imm(X9,4)])?;
+        self.cond(Cond::Lo)?;
+        self.seq(&[ldr_uoff(Width::B32,X9,X11,0),str_uoff(Width::B32,X9,val,0),
+            add_imm(X10,val,4),add_imm(X11,X11,4),movz(X12,0,0)])?;
+        self.forward()?;
+        self.seq(&[movz(t,1,0),mov_reg(X0,t)])?;
+        ensure(self.read()?&0xff00_001f==cbz(X0,0))?;
+        let saved=if self.word()?==mov_reg(t,idx){dest}else{
+            let d=self.word()?&31;
+            if mov_reg(X0,d)!=output{self.reg(d)?;}
+            self.take(mov_reg(d,dest))?;d
+        };
+        self.seq(&[mov_reg(t,idx),mov_reg(val,X4)])?;self.forward()?;
+        if output&0xffc0_03ff==ldr_uoff(Width::B64,X0,SP,0) {
+            self.take((output^0x0040_0000)|saved)?;
+            let at=((output>>10)&4095) as u64*8;
+            ensure(!self.loads.iter().take(self.loads.len()-1).any(|&k|k==at))?;
+        }else{
+            let d=(output>>16)&31;
+            if saved!=d {self.take(mov_reg(d,saved))?;}
+        }
+        self.seq(&[mov_reg(cap,t),mov_reg(len,val)])?;
+        ensure(self.pc==end && self.disjoint())?;
+        let mut p=Prefix::new();
+        p.save(&[X0,X1,X2,X3,X4,X5,X9,X10,X11]);
+        p.seq(&[iv|X10,bound|X2,length|X3,cmp_reg(X2,X10)]);p.guard(Cond::Ls);
+        p.put(cmp_reg(cap,len));p.guard(Cond::Ls);
+        for r in [X2,cap]{p.seq(&[lsr_imm(X9,r,53),cmp_imm(X9,0)]);p.guard(Cond::Ne);}
+        p.seq(&[sub_reg(X4,X2,X10),sub_reg(X5,cap,len),lsr_imm(X5,X5,2),cmp_reg(X4,X5),
+            csel(X4,X4,X5,Cond::Lo),cmp_imm(X4,9)]);p.guard(Cond::Lo);
+        p.seq(&[sub_imm(X4,X4,1),lsr_imm(X4,X4,3),lsl_imm(X5,X4,3),
+            add_reg(X11,X10,X5),cmp_reg(X11,X3)]);p.guard(Cond::Hi);
+        p.seq(&[lsl_imm(X2,X11,2),add_reg(X3,len,X5)|(2<<10),source|X0,output|X1]);
+        p.separate(X0,X2,X9);p.separate(X1,X3,X9);
+        p.seq(&[add_reg(X0,X0,X10)|(2<<10),add_reg(X1,X1,len),
+            cmp_reg(X0,X3),b_cond(Cond::Hs,3),cmp_reg(X1,X2)]);p.guard(Cond::Lo);
+        let body=p.words.len();
+        p.seq(&[0xacc1_0400,0xac81_0420,subs_imm(X4,X4,1)]);p.repeat(body,Cond::Ne);
+        p.seq(&[(iv^0x0040_0000)|X11,add_reg(len,len,X5)|(2<<10)]);
+        p.finish();Some(p)
+    }
+}
+impl CodeBuf {
+    #[partial]
+    pub(super) fn unpack_words(&self,top:usize,end:usize)->Option<Prefix>{
+        ensure(end>top+100 && end<=top+240 && self.frame>=16 && !self.variable_sp)?;
+        let mut s=Scan{code:&self.words,pc:top,frame:self.frame,used:0x1e3f,invariant:0,writes:Vec::new(),loads:Vec::new()};
+        s.parse_unpack(end)
+    }
+}

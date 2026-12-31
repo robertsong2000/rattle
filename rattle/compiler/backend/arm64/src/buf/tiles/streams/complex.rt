@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Interleaved complex add/sub with a strided complex product.
+//! All scalar loads precede the four stores. Preserve that order even for
+//! overlapping ranges. Retain separate rounding and NaN operand order.
+use super::{Scan,Prefix,ensure};
+use crate::arm64::*;
+
+impl<'a> Scan<'a> {
+    fn component(&mut self,base:u32,len:u32,i:u32,d:u32,write:bool)->Option<()> {
+        ensure(self.bounds(i)?==len)?;
+        let op=if write {0xb820_7800}else{0xb860_7800};
+        if write && self.word()?==mov_reg(X11,i) {self.read()?;}
+        self.take(op|(i<<16)|(base<<5)|d)
+    }
+    fn times(&mut self,a:u32,f:u32)->Option<()> {
+        self.seq(&[ubfm64(X8,a,0,31),fmov_from_gpr(false,0,X8),fmov_from_gpr(false,1,X9),
+            fmul(false,f,0,1),fmov_to_gpr(false,X0,f)])
+    }
+    fn combine(&mut self,a:u32,slot:u32,d:u32,minus:bool)->Option<()> {
+        self.seq(&[ubfm64(X17,a,0,31),ldr_uoff(Width::B32,X0,SP,slot),mov_reg(X8,X0),
+            fmov_from_gpr(false,0,X17),fmov_from_gpr(false,1,X0),
+            if minus {fsub(false,0,0,1)} else {fadd(false,0,0,1)},
+            fmov_to_gpr(false,X0,0),mov_reg(d,X0)])
+    }
+
+    #[partial]
+    pub(super) fn complex(&mut self,out:&mut Prefix,stage:&mut Prefix)->Option<usize> {
+        let first=self.pc;
+        self.used|=1u32<<X8;
+        let count=self.stack(X1)?;
+        let index=self.reg_at(0,5)?;
+        self.take(cmp_reg(index,X1))?;self.cond(Cond::Hs)?;
+        let k=self.dest()?;
+        self.seq(&[mov_reg(k,index),add_imm(index,index,1)])?;
+        let start=(self.code.get(self.pc.wrapping_add(1))?>>5)&31;
+        self.reg(start)?;
+        self.checked_add(X17,start,k)?;
+        self.seq(&[movz(X0,2,0),lsl_imm(X9,X17,1),umulh(X10,X0,X17)])?;
+        let i=self.reg_at(2,0)?;
+        ensure(self.code.get(self.pc.wrapping_add(1)).copied()==Some(cset(X2,Cond::Ne)))?;
+        self.checked_product(i)?;self.take(mov_reg(X9,i))?;
+        let m=(self.word()?>>16)&31;self.stable(m)?;
+        self.seq(&[mvn_reg(X0,m),mov_reg(X17,X0),cmp_reg(i,X0)])?;
+        self.cond(Cond::Hi)?;
+        let h=self.dest()?;
+        self.seq(&[add_reg(h,i,m),cmp_imm(m,0)])?;self.cond(Cond::Eq)?;
+        let n=self.const32(X0)?;
+        ensure(n>0 && n<=0x1000_0000)?;
+        self.take(mov_reg(X1,m))?;
+        let skip=self.divide()?;
+        self.seq(&[mul(X9,k,X0),umulh(X10,k,X0)])?;
+        self.checked_product(k)?;
+        self.seq(&[mvn_reg(X0,k),mov_reg(X17,X0)])?;
+        ensure(self.const32(X0)?==n)?;
+        self.take(cmp_reg(X0,X17))?;self.cond(Cond::Hi)?;
+        ensure(self.const32(X0)?==n)?;
+        self.seq(&[add_reg(X17,X0,k),movz(X0,2,0),lsl_imm(X9,X17,1),umulh(X10,X0,X17)])?;
+        let w=self.reg_at(1,0)?;self.checked_product(w)?;
+        let len=self.bounds(h)?;
+        let base=(self.word()?>>5)&31;self.stable(base)?;
+        self.take(0xb860_7800|(h<<16)|(base<<5)|k)?;
+        self.component(base,len,w,X9,false)?;self.times(k,0)?;
+        let rr=self.spill(X0,Width::B32)?;
+        self.next_index(k,h)?;
+        let tmp=self.reg_at(7,0)?;
+        self.component(base,len,k,tmp,false)?;
+        self.next_index(k,w)?;self.component(base,len,k,X9,false)?;
+        self.times(tmp,0)?;
+        self.seq(&[mov_reg(X17,X0),ldr_uoff(Width::B32,X0,SP,rr),mov_reg(X8,X0),
+            fmov_from_gpr(false,0,X0),fmov_from_gpr(false,1,X17),fsub(false,0,0,1),fmov_to_gpr(false,X0,0)])?;
+        let re=self.spill(X0,Width::B32)?;
+        self.component(base,len,h,tmp,false)?;
+        self.next_index(k,w)?;self.component(base,len,k,X9,false)?;self.times(tmp,0)?;
+        self.take(mov_reg(tmp,X0))?;
+        self.next_index(k,h)?;self.component(base,len,k,k,false)?;
+        self.component(base,len,w,X9,false)?;self.times(k,1)?;
+        self.seq(&[ubfm64(X8,tmp,0,31),fmov_from_gpr(false,0,X8),fadd(false,0,0,1),fmov_to_gpr(false,X0,0)])?;
+        let im=self.spill(X0,Width::B32)?;
+        self.component(base,len,i,tmp,false)?;
+        self.next_index(k,i)?;self.component(base,len,k,w,false)?;
+        self.combine(tmp,re,k,false)?;self.component(base,len,i,k,true)?;
+        self.combine(w,im,k,false)?;self.next_index(i,i)?;self.component(base,len,i,k,true)?;
+        self.combine(tmp,re,i,true)?;self.component(base,len,h,i,true)?;
+        self.combine(w,im,i,true)?;self.next_index(h,h)?;self.component(base,len,h,i,true)?;
+
+        // X11 may have been assigned by any indexed store. Only lower
+        // forms whose last store sets it to the final imaginary index.
+        ensure(self.code.get(self.pc.checked_sub(2)?).copied()==Some(mov_reg(X11,h)))?;
+        out.put(count|X1);out.bypass(cbz(X1,0));
+        out.save(&[X0,X2,X3,X4,X5,X9,X10,X11]);
+        out.put(cmp_imm(index,0));out.guard(Cond::Ne);
+        out.put(cmp_imm(m,0));out.guard(Cond::Eq);
+        out.seq(&[0xd53b_4405,cmp_imm(X5,0)]);out.guard(Cond::Ne);
+        for r in [start,m,X1] {
+            out.seq(&[lsr_imm(X5,r,30),cmp_imm(X5,0)]);out.guard(Cond::Ne);
+        }
+        // Prove both output streams disjoint and below the twiddle table.
+        out.seq(&[lsl_imm(X9,X1,1),cmp_reg(X9,m)]);out.guard(Cond::Hi);
+        out.seq(&[len|X2,movz(X3,n&65535,0),movk(X3,n>>16,1),udiv(X4,X3,m),
+            lsl_imm(X5,start,1),add_reg(X9,X9,X5),add_reg(X9,X9,m),
+            lsl_imm(X5,X3,1),cmp_reg(X9,X5)]);
+        out.guard(Cond::Hi);
+        out.seq(&[sub_imm(X5,X1,1),mul(X5,X5,X4),add_reg(X5,X5,X3),
+            add_imm(X5,X5,1),lsl_imm(X5,X5,1),cmp_reg(X5,X2)]);
+        out.guard(Cond::Hi);
+        out.put(lsl_imm(X5,X5,2));out.separate(base,X5,X0);
+        out.seq(&[lsl_imm(X9,start,3),add_reg(X9,base,X9),lsl_imm(X10,m,2),
+            add_reg(X10,X9,X10),lsl_imm(X11,X3,3),add_reg(X11,base,X11),
+            lsl_imm(X4,X4,3),mov_reg(index,X1),lsl_imm(X0,X4,1),add_reg(X5,X0,X4)]);
+        // Four independent complex products. LD2 deinterleaves both arrays.
+        // Preserve the source operand order, including for NaN propagation.
+        let check=out.words.len();
+        out.seq(&[cmp_imm(X1,4),NOP]);
+        let vec_top=out.words.len();
+        // Contiguous coefficients in the final stage can be read directly.
+        out.seq(&[cmp_imm(X4,8),b_cond(Cond::Ne,5),0x4cdf_8966,0x4c40_8940,0x4c40_8922,b_rel(12)]);
+        out.seq(&[0xfd40_0164,0xfc64_6965,0xfc60_697c,0xfc65_697d,
+            0x4c40_8940,0x4c40_8922,0x8b04_096b,0x4ec5_3884,0x4edd_3b85,0x4e85_1886,0x4e85_5887,
+            0x6e26_dc18,0x6e27_dc39,0x6e27_dc1a,0x6e26_dc3b,
+            0x4eb9_d718,0x4e3b_d75a,0x4e38_d440,0x4e3a_d461,
+            0x4eb8_d444,0x4eba_d465,0x4c9f_8920,0x4c9f_8944,
+            sub_imm(X1,X1,4),cmp_imm(X1,4)]);
+        out.repeat(vec_top,Cond::Hi);
+        let top=out.words.len();
+        *out.words.get_mut(check.wrapping_add(1))?=b_cond(Cond::Ls,top.wrapping_sub(vec_top).wrapping_add(1) as i64);
+        // One to four scalar pairs remain. Retain the last arithmetic
+        // results in FP registers for exact reconstruction of live-outs.
+        out.seq(&[0x2d40_0540,0x2d40_0d62,0x2d40_1524,add_reg(X11,X11,X4),
+            fmul(false,30,0,2),fmul(false,7,1,3),fmul(false,28,0,3),fmul(false,29,1,2),
+            fsub(false,6,30,7),fadd(false,7,28,29),
+            fadd(false,0,4,6),fadd(false,1,5,7),fsub(false,2,4,6),fsub(false,3,5,7),
+            0x2c81_0520,0x2c81_0d42,subs_imm(X1,X1,1)]);
+        out.repeat(top,Cond::Ne);
+        out.seq(&[sub_reg(h,X10,base),lsr_imm(h,h,2),sub_imm(h,h,1),
+            sub_imm(X0,h,1),mov_reg(X11,h),movz(X2,0,0),movz(X10,0,0),
+            fmov_to_gpr(false,tmp,4),fmov_to_gpr(false,w,5),
+            fmov_to_gpr(false,k,1),fmov_to_gpr(false,i,3),
+            fmov_to_gpr(false,X8,7),mov_reg(X17,w),
+            fmov_from_gpr(false,0,i),fmov_from_gpr(false,1,X8),
+            0xbd00_03fe|(rr<<10),0xbd00_03e6|(re<<10),0xbd00_03e7|(im<<10)]);
+        // Re-emit the exact source-location writes once. The frame is
+        // disjoint from both input and output, and all slots are distinct.
+        for pos in first..self.pc {
+            let op=*self.code.get(pos)?;
+            if op&0xffc0_03e0==str_uoff(Width::B64,0,SP,0)
+                || op&0xffe0_001f==movz(X9,0,0) || op&0xffe0_001f==movk(X9,0,2) {
+                out.put(op);
+            }
+        }
+        // Success restores only invariant scratch registers. Guard failure
+        // restores all eight and runs the untouched loop from its first pair.
+        out.seq(&[fmov_to_gpr(true,X3,18),fmov_to_gpr(true,X4,19),fmov_to_gpr(true,X5,20),b_rel(9)]);
+        let _=self.stage(stage,first,index,start,k,i,h,m,n,base,len,count);
+        Some(skip)
+    }
+}

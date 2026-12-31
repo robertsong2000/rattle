@@ -337,8 +337,13 @@ impl CodeBuf {
                 }
             }
             if simple {
+                // Preserve copy affinity in packed mask and vector transfer
+                // kernels. Their spill costs differ from scalar arithmetic.
+                let scalar=self.words.iter().any(|&w|w&0xffe0_fc00==umulh(0,0,0) || w&0xffe0_fc00==fmul(false,0,0,0))
+                    && !self.words.iter().any(|&w|w&0xffe0_fc00==0x6e20_8c00
+                    || w&0xffff_fc1f==0xad40_0400);
                 exact = paths::allocate(&mut slots, &accesses, &incoming, &stops, wide,
-                    &calls, &self.preparing, busy, args_end, self.frame, &mut spills);
+                    &calls, &self.preparing, busy, args_end, self.frame, scalar, &mut spills);
             }
         }
         let used = if let Some(n) = exact { n } else {

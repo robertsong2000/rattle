@@ -37,9 +37,11 @@ impl CodeBuf {
             if let Some(t) = jumps.get_mut(p.word_idx) { *t = k; }
         }
         let mut call = vec![false;self.words.len()];
+        let mut masks = vec![0x1_413fu32;self.words.len()];
         for f in &self.fixups {
             if let crate::buf::FixupKind::Branch { link:true } = f.kind {
                 if let Some(t) = call.get_mut(f.word_idx) { *t=true; }
+                if let Some(t) = masks.get_mut(f.word_idx) { *t=f.arg_mask; }
             }
             for k in 0..2 {
                 if let Some(t) = fixed.get_mut(f.word_idx.wrapping_add(k)) { *t = true; }
@@ -63,7 +65,7 @@ impl CodeBuf {
                         _ => next | edge,
                     };
                 } else if call.get(pc).copied().unwrap_or(false) {
-                    next = 0xfffd_413f;
+                    next = (u32::MAX << 18) | masks.get(pc).copied().unwrap_or(0x1_413f);
                 } else if fixed.get(pc).copied().unwrap_or(true) {
                     next = u32::MAX;
                 } else {

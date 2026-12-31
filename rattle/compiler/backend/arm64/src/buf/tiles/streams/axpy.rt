@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: Apache-2.0
+//! In-place scaled subtraction of two contiguous spans with a common
+//! induction variable. Require non-overlapping spans or identical origins.
+use super::{Scan,Prefix,ensure};
+use crate::arm64::*;
+impl<'a> Scan<'a>{
+    fn float_row(&mut self,t:u32,k:u32,r:u32)->Option<(u32,u32,u32)>{
+        let pitch=self.imm(X1)?;
+        let product=self.read()?;
+        ensure(pitch>0 && (product==mul(X9,r,X1) || (pitch & pitch.wrapping_sub(1)==0 &&
+            product==lsl_imm(X9,r,pitch.trailing_zeros()))))?;
+        self.take(umulh(X10,r,X1))?;self.checked_product(t)?;
+        self.checked_add(t,t,k)?;
+        let len=self.span(t)?;
+        let src=(self.word()?>>5)&31;
+        self.take(0xb860_7809|(src<<5)|(t<<16))?;
+        Some((pitch,len,self.stable(src)?))
+    }
+    #[partial]
+    pub(super) fn axpy(&mut self,end:usize,p:&mut Prefix)->Option<()>{
+        let i=self.reg((self.word()?>>5)&31)?;
+        let n=self.limit(i)?;ensure(n>=8)?;
+        self.cond(Cond::Hs)?;
+        let k=self.dest()?;self.seq(&[mov_reg(k,i),add_imm(i,i,1)])?;
+        let row=(self.code.get(self.pc.wrapping_add(1))? >>5)&31;
+        let arg=self.stable(row)?;
+        let t=self.reg(self.code.get(self.pc.wrapping_add(4))?&31)?;
+        let (pitch,len,src)=self.float_row(t,k,row)?;
+        let load=self.read()?;
+        let slot=(load>>10)&4095;
+        ensure(load==ldr_uoff(Width::B32,X0,SP,slot))?;
+        self.loads.push((slot as u64)<<2);
+        self.seq(&[mov_reg(X8,X0),fmov_from_gpr(false,0,X0),fmov_from_gpr(false,1,X9),
+            fmul(false,0,0,1),fmov_to_gpr(false,X0,0)])?;
+        let spill=self.spill(X0,Width::B32)?;
+        let dst=self.stack(X0)?;
+        let (other,cap,base)=self.float_row(t,k,X0)?;
+        ensure(other==pitch && pitch>=n && src==base && len==cap)?;
+        self.seq(&[ldr_uoff(Width::B32,X0,SP,spill),mov_reg(X8,X0),fmov_from_gpr(false,0,X9),
+            fmov_from_gpr(false,1,X0),fsub(false,0,0,1),fmov_to_gpr(false,X0,0),
+            0xb820_7800|(t<<16)|(((src>>16)&31)<<5)])?;
+        ensure(self.pc==end && self.disjoint())?;
+        p.save(&[X0,X1,X2,X3,X4,X5,X9,X10]);
+        p.put(cmp_imm(i,n.wrapping_sub(4)));p.guard(Cond::Hs);
+        p.seq(&[0xd53b_4409,cmp_imm(X9,0)]);p.guard(Cond::Ne);
+        p.seq(&[arg|X0,dst|X1,orr_reg(X9,X0,X1),lsr_imm(X9,X9,32),cmp_imm(X9,0)]);p.guard(Cond::Ne);
+        p.seq(&[movz(X2,pitch,0),mul(X0,X0,X2),mul(X1,X1,X2),cmp_reg(X0,X1),
+            csel(X5,X0,X1,Cond::Hs),add_imm(X5,X5,n),len|X3,cmp_reg(X5,X3)]);p.guard(Cond::Hi);
+        p.seq(&[src|X4,lsl_imm(X5,X5,2)]);p.separate(X4,X5,X9);
+        p.seq(&[add_reg(X0,X0,i),add_reg(X1,X1,i),lsl_imm(X0,X0,2),lsl_imm(X1,X1,2),
+            add_reg(X0,X4,X0),add_reg(X1,X4,X1),ldr_uoff(Width::B32,X9,SP,slot),0x4e04_0d23]);
+        let loop_pc=p.words.len();
+        // Keep FMUL and FSUB separate. The scalar suffix is always nonempty.
+        p.seq(&[0x3cc1_0400,0x3dc0_0021,0x6e20_dc60,0x4ea0_d421,0x3c81_0421,
+            add_imm(i,i,4),cmp_imm(i,n.wrapping_sub(4))]);
+        p.repeat(loop_pc,Cond::Lo);p.finish();Some(())
+    }
+}

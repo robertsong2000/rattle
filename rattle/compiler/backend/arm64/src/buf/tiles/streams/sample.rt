@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Q8 bilinear sampling of two byte rows. Recognize both weighted sums,
+//! the checked vertical blend and rounding, and the indexed store.
+use super::{Scan,Prefix,ensure};
+use crate::arm64::*;
+
+impl<'a> Scan<'a> {
+    fn byte_at(&mut self,idx:u32,base:u32,len:u32)->Option<()> {
+        ensure(self.bounds(idx)?==len)?;
+        self.take(0x3860_6809|(idx<<16)|(base<<5))
+    }
+    fn product32(&mut self,r:u32,d:u32)->Option<()> {
+        self.seq(&[mul(X9,X0,r),ubfm64(X10,X9,0,31),cmp_reg(X9,X10),
+            cset(X2,Cond::Ne),ubfm64(X0,X9,0,31)])?;
+        let slot=self.spill(X0,Width::B32)?;
+        self.spill(X2,Width::B8)?;
+        self.take(mov_reg(X0,X2))?;self.nz()?;
+        self.take(ldr_uoff(Width::B32,d,SP,slot))
+    }
+    fn complement(&mut self,r:u32)->Option<()> {
+        self.seq(&[movz(X0,256,0),ubfm64(X1,r,0,31),cmp_reg(X0,X1)])?;
+        self.cond(Cond::Lo)?;
+        self.take(movz(X0,256,0))
+    }
+    fn checked_bias(&mut self,d:u32,r:u32,k:u32)->Option<()> {
+        self.seq(&[mov_reg(X0,r),movz(X1,65535u32.wrapping_sub(k),0),
+            movk(X1,65535,1),movk(X1,65535,2),movk(X1,65535,3),cmp_reg(X0,X1)])?;
+        self.cond(Cond::Hi)?;
+        self.take(add_imm(d,r,k))
+    }
+    fn weighted_add(&mut self,t:u32,a:u32,d:u32)->Option<()> {
+        self.seq(&[mov_reg(t,X9),mvn_reg(X0,X9),ubfm64(X17,X0,0,31),
+            ubfm64(X0,a,0,31),cmp_reg(X0,X17)])?;
+        self.cond(Cond::Hi)?;
+        self.take(add_reg(d,a,t)&0x7fff_ffff)
+    }
+
+    #[partial]
+    pub(super) fn sample(&mut self,out:&mut Prefix)->Option<usize> {
+        let index=self.reg_at(0,5)?;
+        let width=self.limit(index)?;
+        ensure(width>2)?;
+        self.cond(Cond::Hs)?;
+        let x=self.dest()?;
+        self.seq(&[mov_reg(x,index),add_imm(index,index,1)])?;
+        let pos=self.reg_at(4,0)?;
+        let span=self.multiply(pos,x)?;
+        ensure(span>0 && span<=4095)?;
+        self.seq(&[movz(X1,256,0),lsl_imm(X9,pos,8),umulh(X10,pos,X1)])?;
+        self.checked_product(pos)?;
+        self.seq(&[mov_reg(X9,pos),mov_reg(X0,pos)])?;
+        let div=self.imm(X1)?;
+        ensure(div==width)?;
+        let skip=self.divide()?;
+        let t=self.dest()?;self.take(mov_reg(t,X0))?;
+        let dx=self.dest()?;self.take(ubfm64(dx,X0,0,7))?;
+        let v=self.stack(X0)?;
+        self.take(lsr_imm(X0,X0,8))?;
+        let pitch=self.multiply(pos,X0)?;
+        ensure(pitch>1 && pitch<=4094)?;
+        self.seq(&[lsr_imm(X0,t,8),mov_reg(t,X0),mvn_reg(X0,X0),cmp_reg(pos,X0)])?;
+        self.cond(Cond::Hi)?;self.take(add_reg(pos,pos,t))?;
+        self.complement(dx)?;
+        self.take(sub_reg(t,X0,dx)&0x7fff_ffff)?;
+        let len=self.bounds(pos)?;
+        let base=(self.word()?>>5)&31;self.stable(base)?;
+        self.take(0x3860_6809|(pos<<16)|(base<<5))?;
+        self.take(ubfm64(X0,t,0,31))?;
+        self.product32(X9,X9)?;
+        let a=self.spill(X9,Width::B32)?;
+        self.next_index(t,pos)?;
+        self.byte_at(t,base,len)?;
+        self.take(ubfm64(X0,dx,0,31))?;
+        self.product32(X9,X9)?;
+        self.seq(&[mov_reg(t,X9),mvn_reg(X0,X9),ubfm64(X17,X0,0,31),
+            ldr_uoff(Width::B32,X0,SP,a),cmp_reg(X0,X17)])?;
+        self.cond(Cond::Hi)?;
+        self.seq(&[ldr_uoff(Width::B32,X0,SP,a),add_reg(X0,X0,t)])?;
+        let top=self.spill(X0,Width::B32)?;
+        self.complement(dx)?;
+        self.take(sub_reg(X0,X0,dx))?;
+        let inverse=self.spill(X0,Width::B32)?;
+        self.checked_bias(t,pos,pitch)?;
+        self.byte_at(t,base,len)?;
+        self.take(ldr_uoff(Width::B32,X0,SP,inverse))?;
+        self.product32(X9,t)?;
+        self.checked_bias(pos,pos,pitch.wrapping_add(1))?;
+        self.byte_at(pos,base,len)?;
+        self.take(ubfm64(X0,dx,0,31))?;
+        self.product32(X9,X9)?;
+        self.weighted_add(pos,t,pos)?;
+        let dy=(self.code.get(self.pc.wrapping_add(1))?>>5)&31;
+        self.stable(dy)?;self.complement(dy)?;
+        self.seq(&[sub_reg(X0,X0,dy)&0x7fff_ffff,ldr_uoff(Width::B32,X1,SP,top)])?;
+        self.product32(X1,t)?;
+        self.seq(&[ubfm64(X0,dy,0,31),ubfm64(X1,pos,0,31)])?;
+        self.product32(X1,X9)?;
+        self.weighted_add(pos,t,X0)?;
+        self.seq(&[mov_reg(pos,X0),movz(X1,32767,0),movk(X1,65535,1),
+            ubfm64(X0,X0,0,31),ubfm64(X1,X1,0,31),cmp_reg(X0,X1)])?;
+        self.cond(Cond::Hi)?;
+        self.seq(&[movz(X1,32768,0),add_reg(X0,pos,X1)&0x7fff_ffff,
+            lsr_imm(X0,X0,16),ubfm64(t,X0,0,7)])?;
+        let y=self.stack(X0)?;
+        let step=self.multiply(pos,X0)?;
+        self.seq(&[mvn_reg(X0,x),mov_reg(X17,X0),cmp_reg(pos,X0)])?;
+        self.cond(Cond::Hi)?;self.take(add_reg(pos,pos,x))?;
+        let capacity=self.bounds(pos)?;
+        let dst=self.stack(X10)?;
+        self.seq(&[mov_reg(X11,pos),0x3820_6940|(pos<<16)|t])?;
+
+        out.save(&[X0,X1,X2,X3,X4,X5,X8,X9,X10,X11,X12,X16,X17]);
+        out.seq(&[cmp_imm(index,0)]);out.guard(Cond::Ne);
+        out.seq(&[cmp_imm(dy,255)]);out.guard(Cond::Hi);
+        out.seq(&[v|X0,y|X2]);
+        for r in [X0,X2] {
+            out.seq(&[lsr_imm(X5,r,32),cmp_imm(X5,0)]);out.guard(Cond::Ne);
+        }
+        // All x are in [0,width). floor(x*span/width) is at most span-1.
+        // Both neighboring bytes and the entire output row must be valid.
+        out.seq(&[lsr_imm(X0,X0,8),movz(X1,pitch,0),mul(X0,X0,X1),
+            movz(X9,pitch.wrapping_add(span).wrapping_add(1),0),add_reg(X9,X9,X0),
+            len|X4,cmp_reg(X9,X4)]);out.guard(Cond::Hi);
+        out.seq(&[movz(X4,step,0),mul(X2,X2,X4),add_imm(X10,X2,width),
+            capacity|X4,cmp_reg(X10,X4)]);out.guard(Cond::Hi);
+        out.put(dst|X3);
+        out.separate(base,X9,X5);out.separate(X3,X10,X5);
+        out.seq(&[cmp_reg(X9,X3),b_cond(Cond::Ls,3),cmp_reg(X10,base)]);out.guard(Cond::Hi);
+        out.seq(&[add_reg(X0,base,X0),add_imm(X1,X0,pitch),add_reg(X2,X3,X2),
+            mov_reg(X3,dy),movz(X4,0,0),movz(X5,span,0),lsl_imm(X5,X5,8)]);
+        // ceil(2^64/div) gives exact floor(n/div) in the high product:
+        // n<2^32 and div<2^12, so rounding error is strictly below 1/div.
+        let magic=(u64::MAX/(div as u64)).wrapping_add(1);
+        for part in 0u32..4 {
+            let bits=((magic>>(part.wrapping_mul(16)))&65535) as u32;
+            out.put(if part==0 {movz(X16,bits,part)}else{movk(X16,bits,part)});
+        }
+        let loop_pc=out.words.len();
+        // a*(256-w)+b*w == (a<<8)+(b-a)*w. All weighted values and
+        // rounding fit in u32. LDRH reads two adjacent little-endian pixels.
+        out.seq(&[umulh(X17,X4,X16),add_reg(X4,X4,X5),lsr_imm(X8,X17,8),ubfm64(X17,X17,0,7),
+            0x7868_6809,0x7868_682a,0x5308_7d2b,0x5308_7d4c,0x1200_1d29,0x1200_1d4a,
+            0x4b09_016b,0x4b0a_018c,0x5318_5d29,0x5318_5d4a,0x1b11_2569,0x1b11_298a,
+            0x4b09_014a,0x5318_5d29,0x1b03_2549,0x1140_2129,0x5310_7d29,0x3800_1449,
+            add_imm(index,index,1),cmp_imm(index,width.wrapping_sub(1))]);
+        out.repeat(loop_pc,Cond::Lo);
+        Some(skip)
+    }
+}

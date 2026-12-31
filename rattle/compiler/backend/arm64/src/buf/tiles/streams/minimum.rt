@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Checked signed minima. Keep at least one original iteration, including
+//! the overflow and bounds panic locations, after the vector prefix.
+use super::{CodeBuf,Scan,Prefix,BranchKind,SCRATCH,ensure};
+use crate::arm64::*;
+
+impl CodeBuf{
+    #[partial]
+    pub(super) fn minimum_loop(&self,top:usize,end:usize)->Option<Prefix>{
+        ensure(end-top>=16 && end-top<=68)?;
+        let mut s=Scan{code:&self.words,pc:top,frame:self.frame,used:SCRATCH|0x100,
+            invariant:0,writes:Vec::new(),loads:Vec::new()};
+        let i=s.reg_at(0,5)?;
+        let n=s.limit(i)?;
+        ensure(n>=17)?;
+        let exit=s.cond(Cond::Hs)?;
+        ensure(exit> end || exit<top)?;
+        let j=s.dest()?;s.seq(&[mov_reg(j,i),add_imm(i,i,1)])?;
+        let mut edges=Vec::new();
+        let mut p=Prefix::new();
+        p.save(&[X0,X1,X2,X3,X4,X5,X9,X10]);
+        p.put(cmp_imm(i,0));p.guard(Cond::Ne);
+        let span=(n-1)&!3u32;
+        if s.word()?&0xff80_001f==movz(X1,0,0){
+            s.relax(i,j,n,span,&mut p,&mut edges)?;
+        }else{
+            // A masked final element can skip the compare. Its scratch
+            // operands may be elided only if dead at the loop exit.
+            s.masked_min(i,j,n,span,&mut p,&mut edges)?;
+            ensure(*self.trace_live().get(exit)?&3==0)?;
+        }
+        ensure(s.pc==end && s.disjoint())?;
+        for f in &self.fixups{ensure(f.word_idx.wrapping_add(1)<top || f.word_idx>end)?;}
+        for q in &self.patches{
+            let a=q.word_idx;let b=self.labels.get(q.label).copied().flatten()?;
+            if top<b && b<=end || b==top && a>=top && a<end{
+                ensure(b==top && edges.contains(&a))?;
+            }
+        }
+        p.finish();Some(p)
+    }
+}
+impl<'a> Scan<'a>{
+    #[partial]
+    fn masked_min(&mut self,i:u32,j:u32,n:u32,span:u32,p:&mut Prefix,edges:&mut Vec<usize>)->Option<()>{
+        let top=self.pc-4;
+        let size=(self.word()?>>16)&31;self.stable(size)?;
+        self.take(cmp_reg(j,size))?;self.cond(Cond::Hs)?;
+        let mask=self.stack(X10)?;
+        self.seq(&[0x3860_6949|(j<<16),cmp_imm(X9,0)])?;
+        edges.push(self.pc);ensure(self.cond(Cond::Ne)?==top)?;
+        let cap=(self.word()?>>16)&31;self.stable(cap)?;
+        self.take(cmp_reg(j,cap))?;self.cond(Cond::Hs)?;
+        let src=(self.word()?>>5)&31;self.stable(src)?;
+        let load=0xb860_7800|(src<<5)|(j<<16);
+        self.seq(&[load|X9,sxt(Width::B32,X0,X9)])?;
+        let best=self.reg_at(0,5)?;
+        self.seq(&[sxt(Width::B32,X1,best),cmp_reg(X0,X1)])?;
+        edges.push(self.pc);ensure(self.cond(Cond::Ge)?==top)?;
+        self.take(cmp_reg(j,cap))?;self.cond(Cond::Hs)?;
+        self.take(load|best)?;
+        let index=self.dest()?;self.take(mov_reg(index,j))?;
+        p.put(cmp_imm(size,n));p.guard(Cond::Lo);
+        p.put(cmp_imm(cap,n));p.guard(Cond::Lo);
+        p.seq(&[mask|X1,movz(X3,n,0)]);p.separate(X1,X3,X4);
+        p.seq(&[mov_reg(X0,src),movz(X3,4*n,0)]);p.separate(X0,X3,X4);
+        // Four independent signed minima. Carry absolute indices of
+        // strict improvements. UINT_MAX denotes an unchanged lane.
+        p.seq(&[mov_reg(X4,best),0x4e04_0c83,0x4f07_e7e4,0x4f00_0486,
+            movz(X3,1,2),fmov_from_gpr(true,5,X3),movz(X3,2,0),movk(X3,3,2),
+            0x4e18_1c65,movz(X2,span/4,0)]);
+        let scan=p.words.len();
+        p.seq(&[0x4cdf_7800,0xbc40_4421,0x2f08_a421,0x2f10_a421,
+            0x4ea0_9821,0x4ea0_3462,0x4e22_1c21,0x6ea1_1c03,
+            0x6ea1_1ca4,0x4ea6_84a5,subs_imm(X2,X2,1)]);
+        p.repeat(scan,Cond::Ne);
+        // Break ties by the earliest original index, also across lanes.
+        p.seq(&[0x4eb1_a860,0x4e04_0400,0x6ea0_8c61,0x4ee1_1c84,0x6eb1_a881,
+            fmov_to_gpr(false,X3,1),fmov_to_gpr(false,X4,0),cmp_imm(X3,span),
+            csel(index,X3,index,Cond::Lo),csel(best,X4,best,Cond::Lo),movz(i,span,0)]);
+        Some(())
+    }
+    #[partial]
+    fn relax(&mut self,i:u32,j:u32,n:u32,span:u32,p:&mut Prefix,edges:&mut Vec<usize>)->Option<()>{
+        let top=self.pc-4;
+        let pitch=self.imm(X1)?;ensure(pitch>0)?;
+        let row=(self.word()?>>5)&31;self.stable(row)?;
+        self.seq(&[mul(X9,row,X1),umulh(X10,row,X1),cmp_imm(X10,0),cset(X2,Cond::Ne)])?;
+        let t=self.dest()?;
+        self.seq(&[mov_reg(t,X9),mov_reg(X0,X2)])?;self.nz()?;
+        self.checked_add(t,t,j)?;
+        let len=self.bounds_local(t)?;
+        let src=self.stack(X9)?;
+        self.take(0xb860_7929|(t<<16))?;
+        let offset=(self.word()?>>5)&31;self.stable(offset)?;
+        self.seq(&[add_reg(X0,offset,X9)&0x7fff_ffff,mov_reg(t,X0)])?;
+        self.checked_word_sum(offset,X9)?;
+        let cap=(self.word()?>>16)&31;self.stable(cap)?;
+        self.take(cmp_reg(j,cap))?;self.cond(Cond::Hs)?;
+        let dst=(self.word()?>>5)&31;self.stable(dst)?;
+        let addr=(j<<16)|(dst<<5);
+        self.seq(&[0xb860_7809|addr,sxt(Width::B32,X0,t),sxt(Width::B32,X1,X9),cmp_reg(X0,X1)])?;
+        edges.push(self.pc);ensure(self.cond(Cond::Ge)?==top)?;
+        self.take(cmp_reg(j,cap))?;self.cond(Cond::Hs)?;
+        self.take(0xb820_7800|addr|t)?;
+        p.seq(&[lsr_imm(X2,row,32),cmp_imm(X2,0)]);p.guard(Cond::Ne);
+        p.seq(&[movz(X2,pitch,0),mul(X3,row,X2),add_imm(X4,X3,n),
+            len|X5,cmp_reg(X4,X5)]);p.guard(Cond::Hi);
+        p.put(cmp_imm(cap,n));p.guard(Cond::Lo);
+        p.seq(&[src|X0,lsl_imm(X4,X4,2)]);p.separate(X0,X4,X2);
+        p.seq(&[mov_reg(X1,dst),movz(X5,n*4,0)]);p.separate(X1,X5,X2);
+        p.seq(&[cmp_reg(X1,X4),b_cond(Cond::Hs,3),cmp_reg(X0,X5)]);p.guard(Cond::Lo);
+        p.seq(&[add_reg(X0,X0,X3)|(2<<10),mov_reg(X4,offset),0x4e04_0c83]);
+        // Signed overflow has the sign bit set in (a^sum)&(b^sum).
+        // Commit only complete safe vectors, otherwise replay from i.
+        let scan=p.words.len();
+        p.seq(&[0x3cc1_0400,0x3dc0_0021,0x4ea3_8402,0x6e22_1c04,
+            0x6e22_1c65,0x4e25_1c84,0x4ea1_6c42,0x4eb1_a884,
+            0x1e26_0084,cmp_imm(X4,0)&0x7fff_ffff]);p.guard(Cond::Lt);
+        p.seq(&[0x3c81_0422,add_imm(i,i,4),cmp_imm(i,span)]);p.repeat(scan,Cond::Lo);
+        Some(())
+    }
+}

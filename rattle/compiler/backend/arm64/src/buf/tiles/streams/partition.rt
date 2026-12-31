@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Hoist checks from a pair of monotone signed i32 scans and a swap.
+//! Only commit complete swaps. Re-enter the original loop for final scans.
+use super::{Scan,Prefix,ensure};
+use crate::arm64::*;
+impl<'a> Scan<'a> {
+    fn advance_to(&mut self,c:Cond)->Option<()> {
+        let pc=self.cond(c)?;
+        ensure(pc>=self.pc && pc<self.code.len())?;
+        self.pc=pc;Some(())
+    }
+    fn p_bound(&mut self,index:u32,meta:&mut Vec<u32>)->Option<u32> {
+        let start=self.pc;
+        let src=self.word()?&31;self.stable(src)?;
+        self.spill(src,Width::B64)?;self.imm(X9)?;
+        ensure(self.read()?&0xffe0_001f==movk(X9,0,2))?;
+        self.spill(X9,Width::B64)?;
+        for i in start..self.pc {meta.push(*self.code.get(i)?);}
+        let n=(self.word()?>>16)&31;self.stable(n)?;
+        self.seq(&[mov_reg(X1,n),cmp_reg(index,n)])?;
+        self.advance_to(Cond::Lo)?;
+        Some(n)
+    }
+    fn p_compare(&mut self,i:u32,base:u32,pivot:u32)->Option<()> {
+        self.seq(&[mov_reg(X11,i),add_reg(X10,base,i)|0x800,
+            ldr_uoff(Width::B32,X9,X10,0),sxt(Width::B32,X0,X9),
+            sxt(Width::B32,X1,pivot),cmp_reg(X0,X1)])
+    }
+    fn p_increment(&mut self,i:u32)->Option<()> {
+        self.seq(&[mov_reg(X0,i),0xb27f_7be1,movk(X1,65535,2),movk(X1,65535,3),cmp_reg(X0,X1)])?;
+        self.advance_to(Cond::Ls)?;
+        self.seq(&[add_imm(X0,i,1),mov_reg(i,X0)])
+    }
+    #[partial]
+    pub(super) fn partition(&mut self,out:&mut Prefix)->Option<usize> {
+        let first=self.pc;
+        let l=self.reg_at(0,5)?;let r=self.reg_at(0,16)?;
+        let cmp=cmp_reg(l,r);
+        self.take(cmp)?;let end=self.cond(Cond::Hs)?;
+        let left=self.pc;
+        self.take(cmp)?;let right=self.cond(Cond::Hs)?;
+        let mut meta=Vec::new();
+        let len=self.p_bound(l,&mut meta)?;
+        let base=(self.code.get(self.pc.wrapping_add(1))?>>5)&31;self.stable(base)?;
+        let pivot=(self.code.get(self.pc.wrapping_add(4))?>>5)&31;self.stable(pivot)?;
+        self.p_compare(l,base,pivot)?;
+        ensure(self.cond(Cond::Ge)?==right)?;
+        self.p_increment(l)?;
+        self.take(b_rel((left as i64).wrapping_sub(self.pc as i64)))?;
+        ensure(self.pc==right)?;
+        self.take(cmp)?;let swap=self.cond(Cond::Hs)?;
+        self.take(cmp_imm(r,1))?;self.advance_to(Cond::Hs)?;
+        let j=self.dest()?;self.take(sub_imm(j,r,1))?;
+        ensure(self.p_bound(j,&mut meta)?==len)?;
+        self.p_compare(j,base,pivot)?;
+        ensure(self.cond(Cond::Le)?==swap)?;
+        self.take(cmp_imm(r,1))?;self.advance_to(Cond::Hs)?;
+        self.seq(&[sub_imm(X0,r,1),mov_reg(r,X0)])?;
+        self.take(b_rel((right as i64).wrapping_sub(self.pc as i64)))?;
+        ensure(self.pc==swap)?;
+        self.take(cmp)?;ensure(self.cond(Cond::Hs)?==first)?;
+        self.take(cmp_imm(r,1))?;self.advance_to(Cond::Hs)?;
+        self.seq(&[sub_imm(X0,r,1),mov_reg(j,X0),mov_reg(r,X0)])?;
+        let load=0xb860_7800|(base<<5);
+        let store=0xb820_7800|(base<<5);
+        ensure(self.p_bound(l,&mut meta)?==len)?;
+        let a=self.dest()?;self.take(load|(l<<16)|a)?;
+        ensure(self.p_bound(j,&mut meta)?==len)?;
+        let b=self.dest()?;self.take(load|(j<<16)|b)?;
+        ensure(self.p_bound(l,&mut meta)?==len)?;
+        self.take(store|(l<<16)|b)?;
+        ensure(self.p_bound(j,&mut meta)?==len)?;
+        self.seq(&[mov_reg(X11,j),add_reg(X10,base,j)|0x800,str_uoff(Width::B32,a,X10,0)])?;
+        self.p_increment(l)?;
+        ensure(self.pc.wrapping_add(1)==end)?;
+        out.save(&[X0,X1,X9,X10,X11]);
+        out.put(cmp);out.guard(Cond::Hs);
+        out.put(cmp_reg(r,len));out.guard(Cond::Hi);
+        out.seq(&[lsr_imm(X9,r,32),cmp_imm(X9,0)]);out.guard(Cond::Ne);
+        out.put(lsl_imm(X9,r,2));out.separate(base,X9,X0);
+        // X11 remembers the initial left index. X0/X1 are speculative
+        // cursors. The public indices move only after both scans succeed.
+        out.seq(&[mov_reg(X11,l),mov_reg(X0,l),mov_reg(X1,r)]);
+        let top=out.words.len();
+        out.seq(&[load|X9,(cmp_reg(X9,pivot)&0x7fff_ffff),b_cond(Cond::Ge,5),
+            add_imm(X0,X0,1),cmp_reg(X0,X1),b_cond(Cond::Lo,-5),b_rel(17),
+            sub_imm(X1,X1,1),load|(X1<<16)|X10,cmp_reg(X10,pivot)&0x7fff_ffff,
+            b_cond(Cond::Le,4),cmp_reg(X0,X1),b_cond(Cond::Lo,-5),b_rel(10),
+            store|X10,store|(X1<<16)|X9,mov_reg(a,X9),mov_reg(b,X10),
+            add_imm(l,X0,1),mov_reg(r,X1),mov_reg(X0,l),cmp_reg(X0,X1)]);
+        out.repeat(top,Cond::Lo);
+        out.put(cmp_reg(X11,l));out.guard(Cond::Eq);
+        // Last committed swap overwrote all six location records. Their
+        // values are invariant and no data read aliases the stack frame.
+        out.seq(&meta);
+        out.seq(&[mov_reg(j,r),mov_reg(X11,r),add_reg(X10,base,r)|0x800,
+            mov_reg(X0,l),movn(X1,1,0),b_rel(6)]);
+        Some(usize::MAX)
+    }
+}

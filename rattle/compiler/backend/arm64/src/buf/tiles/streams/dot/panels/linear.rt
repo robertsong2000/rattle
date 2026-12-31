@@ -1,0 +1,457 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Fuse checked affine transforms of three byte planes. The coefficient
+//! matrix is derived from the operations. No assumption about pixel values.
+use super::{Scan,Prefix,Cursor,CodeBuf,ensure,BUSY,constant,alias_guard};
+use super::super::BranchKind;
+use crate::arm64::*;
+
+#[derive(Clone,Copy)]
+struct Plane{skip:u32,offset:u32,center:u32,reg:u32,spill:u32}
+#[derive(Clone,Copy)]
+struct Mix{input:u32,scale:u32,minus:bool}
+
+#[derive(Drop)]
+struct Channels{
+    planes:[Plane;3], lead:Mix, base:u32,len:u32,dst:u32,cap:u32,
+    outputs:Vec<(Vec<Mix>,u32,u32)>,dynamic:bool,
+}
+
+impl Channels{
+    // Register assignments and spill locations are local to a lane.
+    #[partial]
+    fn equivalent(&self,other:&Channels)->Option<()>{
+        ensure(!self.dynamic && !other.dynamic && self.base==other.base && self.len==other.len
+            && self.dst==other.dst && self.cap==other.cap && self.lead.scale==other.lead.scale)?;
+        for (a,b) in self.planes.iter().zip(other.planes.iter()){
+            ensure(a.center==b.center && a.offset==b.offset && a.skip==b.skip)?;
+        }
+        for ((a,k,m),(b,j,n)) in self.outputs.iter().zip(other.outputs.iter()){
+            ensure(k==j && m==n && a.len()==b.len())?;
+            for (x,y) in a.iter().zip(b.iter()){
+                ensure(x.input==y.input && x.scale==y.scale && x.minus==y.minus)?;
+            }
+        }
+        Some(())
+    }
+}
+
+// Far overflow spills always materialize a frame address in X15.
+fn safe_reg(r:u32)->Option<()> {ensure(r<FP && r!=X15 && (BUSY|0x100)&(1<<r)==0)}
+impl<'a> Scan<'a>{
+    fn channel_reg(&mut self,r:u32)->Option<u32>{
+        safe_reg(r)?;ensure(self.invariant&(1<<r)==0)?;self.used|=1<<r;Some(r)
+    }
+    #[partial]
+    fn load_plane(&mut self,t:u32,offset:u32,base:&mut u32,bound:&mut u32)->Option<Plane>{
+        let cap=self.span(t)?;
+        let op=self.word()?;let r=(op>>5)&31;
+        let (ptr,skip)=if op==0x3860_6800|(t<<16)|(r<<5)|X9{
+            self.read()?;(self.stable(r)?,0)
+        }else{(self.stream_base(t,true)?,8)};
+        ensure(*base==0 || (*base==ptr && *bound==cap))?;
+        *base=ptr;*bound=cap;
+        let n=(self.word()?>>10)&4095;
+        self.take(sub_imm(X0,X9,n)&0x7fff_ffff)?;
+        let mut r=XZR;let mut spill=0;
+        if self.word()?&0xffc0_03ff==str_uoff(Width::B32,X0,SP,0){spill=self.spill(X0,Width::B32)?;}
+        else{r=self.channel_reg(self.word()?&31)?;self.take(mov_reg(r,X0))?;}
+        self.seq(&[sxt(Width::B32,X0,X0),sxt(Width::B32,X1,X9),cmp_reg(X0,X1),cset(X0,Cond::Gt),cmp_imm(X0,0)])?;
+        self.cond(Cond::Ne)?;
+        Some(Plane{reg:r,spill,center:n,offset,skip})
+    }
+    #[partial]
+    fn term(&mut self,planes:&[Plane])->Option<(Mix,u32)>{
+        let scale=self.imm(X0)?;
+        // Four terms * 4095 * 65535 and a rounding bias fit signed i32.
+        let mut r=(self.word()?>>16)&31;
+        let j=if self.word()?&0xffc0_03ff==ldr_uoff(Width::B32,X1,SP,0){
+            let slot=(self.read()?>>10)&4095;r=X1;
+            planes.iter().position(|v|v.reg==XZR && v.spill==slot)?
+        }else{safe_reg(r)?;planes.iter().position(|v|v.reg==r)?};
+        self.seq(&[0x9b20_7c09|(r<<16),sxt(Width::B32,X10,X9),cmp_reg(X9,X10),cset(X2,Cond::Ne)])?;
+        let dest=if self.word()?==mov_reg(X0,X2){
+            self.read()?;self.nz()?;let d=self.word()?&31;
+            self.take(ubfm64(d,X9,0,31))?;d
+        }else{
+            // The product and overflow bit can both be frame temporaries.
+            ensure(self.invariant&(1<<X15)==0)?;self.used|=1<<X15;
+            self.take(ubfm64(X0,X9,0,31))?;
+            let slot=self.spill(X0,Width::B32)?;
+            let d=self.product_reload(slot)?;
+            if d==X9 && planes.len()==1{32+self.spill(X9,Width::B32)?}else{d}
+        };
+        Some((Mix{input:j as u32,scale,minus:false},dest))
+    }
+    #[partial]
+    fn add_term(&mut self,acc:u32,term:&mut Mix)->Option<u32>{
+        let mut a=acc;
+        if acc>=32{self.take(ldr_uoff(Width::B32,X0,SP,acc-32))?;a=X0;}
+        let op=self.read()?;
+        let sub=op==sub_reg(X0,a,X9)&0x7fff_ffff;
+        ensure(sub || op==add_reg(X0,a,X9)&0x7fff_ffff)?;
+        term.minus=sub;
+        // Encode a transient 32-bit spill outside the register range.
+        let r=if self.word()?&0xffc0_03ff==str_uoff(Width::B32,X0,SP,0){
+            self.spill(X0,Width::B32)?+32
+        }else{
+            let d=self.channel_reg(self.word()?&31)?;
+            self.take(mov_reg(d,X0))?;d
+        };
+        if acc>=32{self.take(ldr_uoff(Width::B32,X1,SP,acc-32))?;a=X1;}
+        if sub{
+            self.seq(&[sxt(Width::B32,X0,X0),sxt(Width::B32,X1,a),cmp_reg(X0,X1),cset(X8,Cond::Gt),
+                movz(X1,0,0),sxt(Width::B32,X0,X9),sxt(Width::B32,X1,X1),cmp_reg(X0,X1),cset(X0,Cond::Lt)])?;
+        }else{
+            self.seq(&[cmp_reg(X0,a)&0x7fff_ffff,cset(X8,Cond::Lt),movz(X1,0,0),ubfm64(X0,X9,31,31)])?;
+        }
+        self.take(cmp_reg(X8,X0))?;self.cond(Cond::Ne)?;Some(r)
+    }
+    #[partial]
+    fn clamp(&mut self,acc:u32,edges:&mut Vec<(usize,usize)>)->Option<(u32,u32,u32,u32)>{
+        ensure(acc<32)?;
+        let bias=(self.word()?>>10)&4095;
+        self.take(add_imm(X0,acc,bias)&0x7fff_ffff)?;
+        let mut bias_slot=None;
+        let r=if self.word()?&0xffc0_03ff==str_uoff(Width::B32,X0,SP,0){
+            bias_slot=Some(self.spill(X0,Width::B32)?);X0
+        }else{
+            let d=self.word()?&31;
+            if d!=X17{self.channel_reg(d)?;}
+            ensure(d!=acc)?;self.take(mov_reg(d,X0))?;d
+        };
+        self.seq(&[sxt(Width::B32,X0,X0),sxt(Width::B32,X1,acc),cmp_reg(X0,X1),
+            cset(X0,Cond::Lt),cmp_imm(X0,0)])?;
+        self.cond(Cond::Ne)?;
+        if let Some(slot)=bias_slot{self.take(ldr_uoff(Width::B32,X0,SP,slot))?;}
+        self.take(sxt(Width::B32,X0,r))?;
+        let shift=self.imm(X1)?;ensure(shift>0 && shift<=12 && bias==1u32<<(shift-1))?;
+        self.seq(&[asrv(X0,X0,X1),ubfm64(X0,X0,0,31)])?;
+        let temp=self.word()?&31;
+        if temp!=X17{self.channel_reg(temp)?;}
+        self.take(mov_reg(temp,X0))?;
+        let spilled=self.word()?&0xffc0_03ff==str_uoff(Width::B32,X0,SP,0);
+        let dst=if spilled{self.spill(X0,Width::B32)?+32}else{
+            let d=self.channel_reg(self.word()?&31)?;
+            self.take(mov_reg(d,X0))?;d
+        };
+        self.seq(&[movz(X1,0,0),sxt(Width::B32,X0,X0),sxt(Width::B32,X1,X1),cmp_reg(X0,X1)])?;
+        let expanded=self.word()?==cset(X0,Cond::Lt);
+        if expanded{self.seq(&[cset(X0,Cond::Lt),mov_reg(X8,X0)])?;}
+        let pc=self.pc;
+        let target=if expanded{
+            let op=self.read()?;
+            ensure(op&0xff00_001f==cbz(X0,0))?;pc+(((op>>5)&0x7ffff) as usize)
+        }else{self.cond(Cond::Ge)?};
+        if spilled{self.seq(&[movz(X9,0,0),str_uoff(Width::B32,X9,SP,dst-32),b_rel(8)])?;}
+        else{self.seq(&[movz(dst,0,0),b_rel(7)])?;}
+        ensure(target==self.pc)?;
+        edges.push((pc,target));
+        let hi=self.imm(X1)?;
+        self.seq(&[sxt(Width::B32,X0,temp),sxt(Width::B32,X1,X1),cmp_reg(X0,X1)])?;
+        let other=self.pc;let join=self.cond(Cond::Le)?;
+        if spilled{self.seq(&[movz(X9,hi,0),str_uoff(Width::B32,X9,SP,dst-32)])?;}
+        else{self.take(movz(dst,hi,0))?;}
+        ensure(self.pc==join)?;
+        edges.push((target.wrapping_sub(1),join));edges.push((other,join));
+        Some((r,dst,shift,hi))
+    }
+    #[partial]
+    fn plane_out(&mut self,k:u32,mut t:u32,index:u32,d:u32,tag:u32)->Option<(u32,u32)>{
+        self.seq(&[movz(X1,3,0),mul(X9,index,X1),umulh(X10,index,X1)])?;self.checked_product(t)?;
+        let mut copy=false;
+        if k==0{self.seq(&[movn(X1,0,0),cmp_reg(t,X1)])?;self.cond(Cond::Hi)?;}
+        else{
+            self.take(mov_reg(X0,t))?;
+            if k==1{self.take(0xb27f_7be1)?;}
+            else{self.seq(&[movz(X1,65533,0),movk(X1,65535,1)])?;}
+            self.seq(&[movk(X1,65535,2),movk(X1,65535,3),cmp_reg(X0,X1)])?;
+            self.cond(Cond::Hi)?;
+            if self.word()?==add_imm(X0,t,k){self.seq(&[add_imm(X0,t,k),mov_reg(t,X0)])?;copy=true;}
+            else if self.word()?==add_imm(X17,t,k){self.read()?;t=X17;}
+            else{self.take(add_imm(t,t,k))?;}
+        }
+        let cap=if tag!=XZR{
+            self.spill(tag,Width::B64)?;
+            ensure(self.read()?&0xffe0_001f==movz(X9,0,2))?;
+            self.spill(X9,Width::B64)?;
+            self.span(if copy{X0}else{t})?
+        }else{self.span(t)?};
+        if self.word()?==mov_reg(X11,t){self.read()?;}
+        let base=(self.word()?>>5)&31;
+        if self.word()?==add_reg(X10,base,t)|(2<<10){
+            self.read()?;
+            if d>=32{
+                self.seq(&[ldr_uoff(Width::B32,X9,SP,d-32),str_uoff(Width::B32,X9,X10,0)])?;
+            }else{self.take(str_uoff(Width::B32,d,X10,0))?;}
+        }else{
+            ensure(d<32)?;
+            self.take(0xb820_7800|(t<<16)|(base<<5)|d)?;
+        }
+        Some((self.stable(base)?,cap))
+    }
+}
+impl<'a> Scan<'a>{
+    fn channel_limit(&mut self,k:u32)->Option<()>{
+        match k{
+            1=>self.take(0xb27f_7be1)?,
+            3=>self.take(0xb27e_77e1)?,
+            2|4=>self.seq(&[movz(X1,65535-k,0),movk(X1,65535,1)])?,
+            _=>return None,
+        }
+        self.seq(&[movk(X1,65535,2),movk(X1,65535,3),cmp_reg(X0,X1)])?;
+        self.cond(Cond::Hi)?;Some(())
+    }
+}
+impl CodeBuf{
+    #[partial]
+    fn read_channels(s:&mut Scan<'_>,ix:u32,limit:u32,source_tag:u32,delayed:bool,reverse:bool,edges:&mut Vec<(usize,usize)>)->Option<Channels>{
+        let mut base=0;let mut len=0;
+        let a=s.load_plane(ix,0,&mut base,&mut len)?;
+        let (lead,l)=s.term(&[a])?;
+        if l<32{s.channel_reg(l)?;s.invariant|=1<<l;}
+        s.seq(&[mvn_reg(X0,ix),mov_reg(X17,X0)])?;
+        let dynamic=limit!=0 && s.word()?==limit;
+        let ub=if dynamic{s.take(limit)?;0}else{s.const32(X0)?};
+        s.take(cmp_reg(X0,X17))?;s.cond(Cond::Hi)?;
+        if dynamic{s.take(limit)?;}else{ensure(s.const32(X0)?==ub)?;}
+        let t=s.channel_reg(s.word()?&31)?;
+        s.take(add_reg(t,X0,ix))?;
+        let b=s.load_plane(t,ub,&mut base,&mut len)?;
+        ensure(b.reg!=t)?;
+        if b.reg!=XZR{s.invariant|=1<<b.reg;}
+        let vb=if dynamic{
+            s.seq(&[movz(X0,2,0),limit|X1,lsl_imm(X9,X1,1),umulh(X10,X0,X1)])?;
+            s.checked_product(t)?;0
+        }else{let n=s.const32(X0)?;
+            if s.word()?==movz(X2,0,0){
+                s.seq(&[movz(X2,0,0),mov_reg(t,X0),mov_reg(X0,X2)])?;s.nz()?;
+            }else{s.take(mov_reg(t,X0))?;}
+            n};
+        s.checked_add(t,t,ix)?;
+        let v=s.load_plane(t,vb,&mut base,&mut len)?;
+        ensure(v.reg!=t)?;
+        if v.reg!=XZR{s.invariant|=1<<v.reg;}
+        ensure(a.skip==b.skip && a.skip==v.skip)?;
+        let planes=[a,b,v];
+        let mut outputs=Vec::new();let mut dst=0;let mut cap=0;
+        for j in 0..3u32{
+            let mut acc=l;let mut ops=Vec::new();
+            while s.word()?&0xffe0_001f==movz(X0,0,0){
+                let (mut x,r)=s.term(&planes[1..])?;
+                ensure(r==X9 && ops.len()<3)?;
+                x.input=x.input.wrapping_add(1);
+                if j==2 && l<32{s.invariant&=!(1<<l);}
+                let next=s.add_term(acc,&mut x)?;
+                ensure(next!=acc && next!=l)?;
+                acc=next;ops.push(x);
+            }
+            ensure(!ops.is_empty())?;
+            let (_,d,shift,hi)=s.clamp(acc,edges)?;
+            // The final store can consume the index itself after
+            // the last source load. Never clobber a loop counter.
+            let out=if j==2 && !delayed && !reverse && s.code.get(s.pc.wrapping_add(5))==Some(&mov_reg(ix,X9)){ix}else{t};
+            ensure(d!=out)?;
+            let (ptr,limit)=s.plane_out(j,out,ix,d,source_tag)?;
+            ensure(j==0 || dst==ptr && cap==limit)?;
+            dst=ptr;cap=limit;
+            outputs.push((ops,shift,hi));
+        }
+        // No channel value escapes to the next lane. Keep the used bits
+        // so a later stable pointer cannot alias a register we wrote.
+        for reg in [b.reg,v.reg]{if reg!=XZR{s.invariant&=!(1<<reg);}}
+        Some(Channels{planes,lead,base,len,dst,cap,outputs,dynamic})
+    }
+
+    #[partial]
+    pub(super) fn linear_map(&self,first:usize,end:usize)->Option<Prefix>{
+        let size=end.wrapping_sub(first);ensure(size>=130 && size<=1800)?;
+        let mut s=Scan{code:&self.words,pc:first,frame:self.frame,used:BUSY|0x100,invariant:0,writes:Vec::new(),loads:Vec::new()};
+        let mut edges=Vec::new();
+        let header=s.read()?;let reverse=header==movz(X1,0,0);
+        let counter;let ix;let width;let delayed;
+        let mut limit=0;let mut group=1;
+        let mut source_tag=XZR;let mut fix=None;
+        if reverse{
+            counter=s.reg((s.word()?>>5)&31)?;s.take(cmp_imm(counter,0))?;s.cond(Cond::Ls)?;
+            s.take(cmp_imm(counter,1))?;s.cond(Cond::Lo)?;
+            s.take(sub_imm(X0,counter,1))?;ix=s.dest()?;
+            s.seq(&[mov_reg(ix,X0),mov_reg(counter,X0)])?;
+            width=0x1000000;delayed=false;
+        }else if header&0xffc0_03ff==ldr_uoff(Width::B64,X1,SP,0){
+            // A runtime end index may also control the plane pitch.
+            s.pc=first;limit=s.stack(X1)?;
+            width=0x1000000;counter=s.reg((s.word()?>>5)&31)?;
+            s.take(cmp_reg(counter,X1))?;s.cond(Cond::Hs)?;
+            ix=s.dest()?;s.seq(&[mov_reg(ix,counter),add_imm(counter,counter,1)])?;
+            delayed=false;
+        }else{
+            counter=s.reg((header>>16)&31)?;ensure(header==mov_reg(X0,counter))?;
+            let threshold=s.const32(X1)?;
+            if matches!(threshold,0xffff_fffd|0xffff_fffb){
+                group=u32::MAX-threshold;
+                s.pc=first+1;s.channel_limit(group)?;
+                s.take(add_imm(X0,counter,group))?;
+                width=s.const32(X1)?;ensure(width>=8 && width<=0x1000000)?;
+                s.take(cmp_reg(X0,X1))?;s.cond(Cond::Hi)?;
+                s.seq(&[movn(X1,0,0),cmp_reg(counter,X1)])?;s.cond(Cond::Hi)?;
+                ix=counter;delayed=false;
+            }else{
+                width=threshold;ensure(width>=5 && width<=0x1000000)?;
+                s.take(cmp_reg(X0,X1))?;s.cond(Cond::Hs)?;
+                delayed=s.word()?&0xffe0_fc1f==cmp_reg(0,0);
+                if delayed{ix=counter;}else if s.word()?==mov_reg(X9,counter){
+                    s.read()?;ix=s.dest()?;
+                    s.seq(&[mov_reg(ix,counter),movz(X1,1,0),add_imm(X0,counter,1),mov_reg(counter,X0)])?;
+                    // Inlined source location, used only by panic metadata.
+                    let f=self.fixups.iter().find(|f|f.word_idx==s.pc)?;
+                    let crate::buf::FixupKind::U32Offset{rd:X0,..}=f.kind else{return None;};
+                    fix=Some(s.pc);
+                    s.seq(&[movz(X0,0,0),movk(X0,0,1),add_reg(X0,BASE_REG,X0)])?;
+                    source_tag=s.dest()?;
+                    ensure(source_tag!=BASE_REG && ix!=BASE_REG && counter!=BASE_REG)?;
+                    s.invariant|=(1<<source_tag)|(1<<BASE_REG);
+                    s.take(mov_reg(source_tag,X0))?;
+                }else{ix=s.dest()?;s.seq(&[mov_reg(ix,counter),add_imm(counter,counter,1)])?;}
+            }
+        }
+        s.invariant|=(1<<ix)|(1<<counter);
+        // Avoid inserting another vector loop into the scalar cleanup of
+        // a small unrolled loop with the same limit. The fallthrough
+        // receives the counter just past the last full group.
+        if !reverse && limit==0 && first>=3{
+            let init=*self.words.get(first-1)?;
+            let src=(init>>16)&31;
+            if init==mov_reg(counter,src) && self.patches.iter().any(|q|q.word_idx==first-2 && matches!(q.kind,BranchKind::B)
+                && matches!(self.labels.get(q.label),Some(Some(back)) if *back<first-2)){
+                let inc=*self.words.get(first-3)?;
+                let step=(inc>>10)&4095;
+                if step>=2 && step<=4 && inc==add_imm(src,src,step) {
+                    for q in &self.patches{
+                        if self.labels.get(q.label)!=Some(&Some(first-1)) || q.word_idx<4 || q.word_idx>=first-3 {continue;}
+                        let mut test=Scan{code:&self.words,pc:q.word_idx-4,frame:self.frame,used:0,invariant:0,writes:Vec::new(),loads:Vec::new()};
+                        if test.take(add_imm(X0,src,step)).is_some() && test.const32(X1)==Some(width)
+                            && test.take(cmp_reg(X0,X1)).is_some() && test.pc==q.word_idx && test.cond(Cond::Hi).is_some(){
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+        let mut c=Cursor{slot:XZR,col:counter,limit,width,reverse,step:1,group:1};
+        let model=Self::read_channels(&mut s,ix,limit,source_tag,delayed || group>1,reverse,&mut edges)?;
+        let mut mirror=false;
+        if group>1{
+            // Every lane must read and write the next pixel, apply the
+            // same affine transform, and use the same invariant spans.
+            for lane in 1..group{
+                s.take(mov_reg(X0,counter))?;
+                s.channel_limit(lane)?;
+                let x=s.channel_reg(s.word()?&31)?;
+                s.take(add_imm(x,counter,lane))?;
+                s.invariant|=1<<x;
+                let next=Self::read_channels(&mut s,x,0,XZR,false,false,&mut edges)?;
+                model.equivalent(&next)?;
+                s.invariant&=!(1<<x);
+            }
+            s.take(mov_reg(X0,counter))?;
+            s.channel_limit(group)?;
+            s.take(add_imm(counter,counter,group))?;
+            c.group=group;
+        }else if !delayed && !reverse && limit==0 && fix.is_none() && s.pc<end{
+            // The second subscript is (2 * width - 1) - ix. The low
+            // index must survive the first store, unlike a normal loop.
+            ensure(ix!=counter && width<=0x800000)?;
+            ensure(!s.code.get(first..s.pc)?.iter().any(|&op|op==mov_reg(ix,X9)))?;
+            let last=width*2-1;
+            ensure(s.const32(X0)?==last)?;s.take(cmp_reg(X0,ix))?;s.cond(Cond::Lo)?;
+            ensure(s.const32(X0)?==last)?;
+            let x=s.channel_reg(s.word()?&31)?;
+            s.take(sub_reg(x,X0,ix))?;
+            s.invariant=(s.invariant&!(1<<ix))|(1<<x);
+            let next=Self::read_channels(&mut s,x,0,XZR,false,false,&mut edges)?;
+            model.equivalent(&next)?;
+            mirror=true;c.width=width*2;
+        }
+        let Channels{planes,lead,base,len,dst,cap,outputs,dynamic}=model;
+        let b=planes[1];let v=planes[2];let ub=b.offset;let vb=v.offset;
+        if delayed{s.finish_cursor(&mut c)?;}
+        ensure(s.disjoint() && s.pc==end && ub<0x4000_0000 && vb<0x4000_0000)?;
+        for f in &self.fixups{ensure(f.word_idx.wrapping_add(1)<first || f.word_idx>end || Some(f.word_idx)==fix)?;}
+        for q in &self.patches{
+            let target=self.labels.get(q.label).copied().flatten()?;
+            if first<target && target<=end || target==first && q.word_idx>=first && q.word_idx<end {
+                ensure(edges.contains(&(q.word_idx,target)))?;
+            }
+        }
+        let mut p=Prefix::new();
+        p.save(&[X0,X1,X2,X3,X4,X5,X9,X10,X16,X17]);
+        if mirror{p.put(cmp_imm(counter,0));p.guard(Cond::Ne);}
+        c.enter(&mut p,4);
+        if dynamic{p.put(lsl_imm(X9,X17,1));}else{constant(&mut p,X9,ub.max(vb));}
+        p.seq(&[add_reg(X9,X9,X17),len|X5,cmp_reg(X9,X5)]);p.guard(Cond::Hi);
+        p.seq(&[movz(X5,3,0),mul(X10,X17,X5),cap|X4,cmp_reg(X10,X4)]);p.guard(Cond::Hi);
+        p.seq(&[lsl_imm(X10,X10,2),base|X0,dst|X1]);
+        if planes[0].skip!=0{p.put(adds_imm(X0,X0,planes[0].skip));p.guard(Cond::Hs);}
+        alias_guard(&mut p);
+        p.seq(&[add_reg(X0,X0,X16),movz(X5,12,0),mul(X5,X5,X16),add_reg(X1,X1,X5)]);
+        if dynamic{p.seq(&[mov_reg(X2,X17),lsl_imm(X4,X17,1)]);}
+        else{constant(&mut p,X2,b.offset);constant(&mut p,X4,v.offset);}
+        p.seq(&[add_reg(X2,X2,X0),add_reg(X4,X4,X0)]);
+        if mirror{
+            constant(&mut p,X3,(width-1)/4);
+            constant(&mut p,counter,((width-1)/4)*4);
+            p.put(movz(X10,2,0));
+        }else{c.commit(&mut p,4);}
+        let mut weights=vec![lead.scale];
+        for (ops,_,_) in &outputs{for x in ops{if !weights.contains(&x.scale){weights.push(x.scale);}}}
+        // Widen the unsigned byte differences directly into signed
+        // halfwords. SMLAL/SMLSL accept signed 16-bit scalars in v0..15.
+        let common=outputs.first()?.2;
+        let narrow=planes.iter().all(|x|x.center<256) && weights.len()<=8
+            && weights.iter().all(|&x|x<=32767) && outputs.iter().all(|x|x.2==common);
+        let dup=if narrow{0x0e01_0ca0}else{0x4e04_0ca0};
+        for (i,f) in planes.iter().enumerate(){p.seq(&[movz(X5,f.center,0),dup|(i as u32).wrapping_add(26)]);}
+        p.put(0x4f00_0406);
+        if narrow{p.seq(&[movz(X5,common,0),0x4e04_0cbf]);}
+        for (j,&w) in weights.iter().enumerate(){
+            let k=j as u32;
+            let ins=if narrow{0x4e02_1ca7|(k<<18)}else{0x4e04_1ca0|((k&3)<<19)|(29+(k>>2))};
+            p.seq(&[movz(X5,w,0),ins]);
+        }
+        let top=p.words.len();
+        for (i,r) in [(0u32,X0),(1,X2),(2,X4)]{
+            if c.step==1 {p.put(0xbc40_4400|(r<<5)|i);}
+            else{p.put(movz(X10,c.step,0));for k in 0..4{p.put(0x0dca_0000|(r<<5)|i|(k<<10));}}
+            if narrow{p.put(0x2e20_2000|((26+i)<<16)|(i<<5)|i);}
+            else{p.seq(&[0x2f08_a400|(i<<5)|i,0x2f10_a400|(i<<5)|i,0x6ea0_8400|((26+i)<<16)|(i<<5)|i]);}
+        }
+        p.put(if narrow{0x0f47_a003}else{0x4f9d_8003});
+        p.seq(&[0x4ea3_1c64,0x4ea3_1c65]);
+        for (j,(ops,shift,hi)) in outputs.iter().enumerate(){
+            let d=j as u32+3;
+            for x in ops{
+                let k=weights.iter().position(|&w|w==x.scale)? as u32;
+                let op=if narrow{0x0f47_2000|((k&3)<<20)|((k&4)<<9)}
+                    else{0x6f80_0000|((29+(k>>2))<<16)|((k&1)<<21)|((k&2)<<10)};
+                p.put(op|(x.input<<5)|d|if x.minus{0x4000}else{0});
+            }
+            p.put(0x4f00_2400|((64-*shift)<<16)|(d<<5)|d);
+            if !narrow{p.seq(&[movz(X5,*hi,0),0x4e04_0ca7]);}
+            let hi_reg=if narrow{31}else{7};
+            p.seq(&[0x4ea6_6400|(d<<5)|d,0x4ea0_6c00|(hi_reg<<16)|(d<<5)|d]);
+        }
+        if c.step==1{p.put(0x4c9f_4823);}else{
+            p.seq(&[movz(X10,c.step*12,0),0x0d8a_a023,0x0d8a_b023,0x4d8a_a023,0x4d8a_b023]);
+        }
+        p.put(subs_imm(X3,X3,1));p.repeat(top,Cond::Ne);
+        if mirror{
+            // Two equal disjoint spans; the scalar loop owns the middle.
+            let gap=(width-((width-1)/4)*4)*2;
+            for r in [X0,X2,X4]{p.put(add_imm(r,r,gap));}
+            p.put(add_imm(X1,X1,gap*12));
+            constant(&mut p,X3,(width-1)/4);
+            p.put(subs_imm(X10,X10,1));p.repeat(top,Cond::Ne);
+        }
+        p.finish();Some(p)
+    }
+}

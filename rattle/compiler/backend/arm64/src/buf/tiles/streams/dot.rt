@@ -1,0 +1,420 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Version affine dot reductions independently of the enclosing traversal.
+//! Keep a nonempty scalar suffix to reproduce all register and frame live-outs.
+use super::{CodeBuf,Scan,Prefix,BranchKind,ensure};
+use crate::arm64::*;
+mod panels;
+
+#[derive(Clone,Copy)]
+struct Dot {
+    relative:bool,index:u32, size:u32, count:u32, addr:u32, bound:u32, lo:u32, hi:u32, row:u32,
+    factor:u32, col:u32, offset:u32, pitch:u32, byte:bool, float:bool,
+    slot:u32, acc:u32,
+}
+
+impl<'a> Scan<'a> {
+    pub(super) fn span(&mut self,t:u32)->Option<u32> {
+        if self.word()?&0xffc0_03e0==str_uoff(Width::B64,0,SP,0) {
+            if self.code.get(self.pc.wrapping_add(6))!=Some(&cset(X0,Cond::Hs)){return self.bounds(t);}
+            let tag=self.word()?&31;self.stable(tag)?;self.spill(tag,Width::B64)?;
+            self.imm(X9)?;ensure(self.read()?&0xffe0_001f==movk(X9,0,2))?;
+            self.spill(X9,Width::B64)?;
+            let cap=(self.word()?>>16)&31;
+            ensure(t!=X9 && t!=X1 && self.invariant&0x100==0)?;
+            self.used|=0x100;
+            self.seq(&[mov_reg(X1,cap),cmp_reg(t,cap),cset(X0,Cond::Hs),mov_reg(X8,X0)])?;
+            self.nz()?;return self.stable(cap);
+        }
+        let w=self.word()?;
+        if w==mov_reg(X1,(w>>16)&31){self.read()?;}
+        let l=(self.word()?>>16)&31;
+        self.stable(l)?;
+        self.take(cmp_reg(t,l))?;self.cond(Cond::Hs)?;
+        Some(mov_reg(0,l))
+    }
+    pub(super) fn stream_base(&mut self,t:u32,byte:bool)->Option<u32>{
+        if byte {
+            let w=self.word()?;
+            let r=(w>>5)&31;
+            let arg=if r==X10 && w==add_imm(X10,X10,8){return None;}
+                else if w==add_imm(X10,r,8) {self.stable(r)?}
+                else {self.stack(X10)?};
+            let b=if w==add_imm(X10,r,8){r}else{X10};
+            self.seq(&[add_imm(X10,b,8),0x3860_6800|(t<<16)|(X10<<5)|X9])?;
+            Some(arg)
+        }else{
+            let r=(self.word()?>>5)&31;
+            self.take(0xb860_7800|(t<<16)|(r<<5)|X9)?;
+            self.stable(r)
+        }
+    }
+    #[partial]
+    pub(super) fn product_check(&mut self)->Option<()>{
+        if self.word()?==mov_reg(X0,X2){
+            self.read()?;self.nz()?;return self.take(ubfm64(X9,X9,0,31));
+        }
+        // Large frames address the checked product's overflow flag via
+        // FP. Track the byte alongside ordinary SP-relative temporaries.
+        self.take(ubfm64(X0,X9,0,31))?;
+        let slot=self.spill(X0,Width::B32)?;
+        self.reg(X15)?;self.product_flag(slot)
+    }
+    pub(super) fn product_flag(&mut self,slot:u32)->Option<()>{
+        self.product_reload(slot).and_then(|reg|ensure(reg==X9))
+    }
+    pub(super) fn product_reload(&mut self,slot:u32)->Option<u32>{
+        let op=self.read()?;ensure(op&0xff80_03ff==sub_imm(X15,FP,0))?;
+        let mut dep=((op>>10)&4095) as u64;let mut low=0;
+        if op&0x400000!=0{
+            low=self.read()?;ensure(low&0xffc0_03ff==sub_imm(X15,X15,0))?;
+            dep=(dep<<12)+(((low>>10)&4095) as u64);
+        }
+        ensure(dep>0 && dep<=self.frame)?;
+        self.writes.push((self.frame-dep,self.frame-dep+1));
+        self.seq(&[str_uoff(Width::B8,X2,X15,0),op])?;
+        if low!=0{self.take(low)?;}
+        self.take(ldr_uoff(Width::B8,X0,X15,0))?;self.nz()?;
+        let dest=self.word()?&31;
+        self.take(ldr_uoff(Width::B32,dest,SP,slot))?;Some(dest)
+    }
+    #[partial]
+    fn dot(&mut self,top:usize,end:usize)->Option<Dot>{
+        self.dot_body(top,end,None,0)
+    }
+    // Spilled induction variables are only accepted when validating an
+    // entire enclosing panel, never by the standalone register prefix.
+    #[partial]
+    fn dot_body(&mut self,top:usize,end:usize,spill:Option<u32>,limit:u32)->Option<Dot>{
+        let index=if let Some(slot)=spill{
+            self.take(ldr_uoff(Width::B64,X0,SP,slot))?;X0
+        }else{self.reg((self.word()?>>5)&31)?};
+        let mut size=XZR;
+        let count=if self.word()?&0xffe0_fc1f==cmp_reg(0,0){
+            size=(self.read()?>>16)&31;self.stable(size)?;4095
+        }else{self.limit(index)?};ensure(count>=8)?;
+        ensure(self.cond(Cond::Hs)?==end.wrapping_add(1))?;
+        let mut slot_k=None;
+        if self.word()?&0xffc0_03ff==str_uoff(Width::B64,index,SP,0){slot_k=Some(self.spill(index,Width::B64)?);}
+        let k=if let Some(q)=spill{
+            ensure(size==XZR)?;
+            self.take(ldr_uoff(Width::B64,X9,SP,q))?;
+            let v=if self.word()?&0xffc0_03ff==str_uoff(Width::B64,X9,SP,0){
+                slot_k=Some(self.spill(X9,Width::B64)?);X0
+            }else{let z=self.dest()?;self.take(mov_reg(z,X9))?;z};
+            self.seq(&[add_imm(X0,X9,1),str_uoff(Width::B64,X0,SP,q)])?;
+            v
+        }else if self.word()?==add_imm(index,index,1){ensure(size!=XZR && slot_k.is_some())?;X0}
+            else{let v=self.dest()?;self.take(mov_reg(v,index))?;v};
+        if spill.is_none(){self.take(add_imm(index,index,1))?;}
+        ensure(index!=X8 && k!=X8)?;
+        let mut lo=0;let mut hi=0;let mut row=0;let mut factor=0;
+        // With a spilled induction the allocator may keep the checked
+        // product in X17 and assign a different register to the address.
+        let mut split=false;
+        let t;
+        let w=self.word()?;
+        let fir=w==mvn_reg(X0,k) || spill.is_some() && w==mvn_reg(X0,X9);ensure(!fir || size==XZR)?;
+        if fir {
+            let r=(self.code.get(self.pc.wrapping_add(1))? >>5)&31;
+            lo=self.stable(r)?;
+            t=self.reg(self.code.get(self.pc.wrapping_add(3))?&31)?;
+            if spill.is_some(){
+                ensure(k!=X0)?;self.seq(&[mvn_reg(X0,X9),cmp_reg(r,X0)])?;
+                self.cond(Cond::Hi)?;self.take(add_reg(t,r,k))?;
+            }else{self.checked_add(t,r,k)?;}
+        } else {
+            if size==XZR && w==cmp_imm((w>>5)&31,0){
+                hi=self.stable((w>>5)&31)?;self.read()?;
+                t=self.dest()?;let r=(self.word()?>>16)&31;lo=self.stable(r)?;
+                self.take(mov_reg(t,r))?;self.cond(Cond::Ne)?;
+            }else{
+                if size==XZR && w==mov_reg(X9,(w>>16)&31){
+                    lo=self.stable((w>>16)&31)?;self.read()?;
+                    let r=(self.word()?>>16)&31;hi=self.stable(r)?;self.take(mov_reg(X10,r))?;
+                }else{
+                    let mut r=X0;
+                    if w&0xffc0_03ff==ldr_uoff(Width::B64,X0,SP,0){row=self.stack(X0)?;}
+                    let scale=if size!=XZR{size}else{factor=self.imm(X1)?;X1};
+                    if row==0{r=(self.word()?>>5)&31;row=self.stable(r)?;}
+                    self.seq(&[mul(X9,r,scale),umulh(X10,r,scale)])?;
+                }
+                let p=if self.code.get(self.pc.wrapping_add(1))==Some(&cset(X2,Cond::Ne)){2}else{1};
+                let dest=self.code.get(self.pc.wrapping_add(p))?&31;
+                if dest==X17 && k==X0 && spill.is_some(){
+                    split=true;
+                    self.checked_product(X17)?;
+                    let sk=slot_k?;
+                    self.seq(&[ldr_uoff(Width::B64,X0,SP,sk),mvn_reg(X0,X0),mov_reg(X8,X0),cmp_reg(X17,X0)])?;
+                    self.cond(Cond::Hi)?;self.take(ldr_uoff(Width::B64,X1,SP,sk))?;
+                    t=self.dest()?;self.take(add_reg(t,X17,X1))?;
+                }else{t=self.reg(dest)?;self.checked_product(t)?;}
+            }
+            if split{ensure(k==X0)?;}else if k==X0{
+                let sk=slot_k?;
+                self.seq(&[ldr_uoff(Width::B64,X0,SP,sk),mvn_reg(X0,X0),cmp_reg(t,X0)])?;
+                self.cond(Cond::Hi)?;self.seq(&[ldr_uoff(Width::B64,X1,SP,sk),add_reg(t,t,X1)])?;
+            }else if self.word()?==mov_reg(X0,k){
+                self.seq(&[mov_reg(X0,k),mvn_reg(X0,X0),cmp_reg(t,X0)])?;
+                self.cond(Cond::Hi)?;self.seq(&[mov_reg(X1,k),add_reg(t,t,X1)])?;
+            }else{self.checked_add(t,t,k)?;}
+        }
+        ensure(t!=X8)?;let bound=self.span(t)?;
+        let byte=self.word()?&0xffe0_fc00!=0xb860_7800;
+        let addr=self.stream_base(t,byte)?;
+        if byte {self.take(sxt(Width::B8,X0,X9))?;}
+        let saved=self.spill(if byte {X0}else{X9},Width::B32)?;
+        let pitch;let offset;let mut col=0;let mut relative=false;
+        if fir {
+            ensure(!byte)?;
+            if limit!=0 && self.word()?==limit && limit&0xffc0_03ff==ldr_uoff(Width::B64,X0,SP,0){
+                ensure(self.stack(X0)?==limit)?;
+                let w=self.read()?;
+                let low=64-((w>>16)&63);
+                ensure(low<=12 && w==0xb240_03e1|((64-low)<<16)|((31-low)<<10))?;
+                let bias=(1u32<<low)-1;
+                self.seq(&[movk(X1,65535,2),movk(X1,65535,3),cmp_reg(X0,X1)])?;
+                self.cond(Cond::Hi)?;
+                ensure(self.stack(X0)?==limit)?;
+                self.take(add_imm(t,X0,bias))?;
+                self.checked_add(t,t,k)?;
+                offset=bias;relative=true;
+            }else{
+                self.seq(&[mvn_reg(X0,k),mov_reg(X17,X0)])?;
+                offset=self.offset(X0)?;self.take(cmp_reg(X0,X17))?;self.cond(Cond::Hi)?;
+                ensure(self.offset(X0)?==offset)?;self.take(add_reg(t,X0,k))?;
+            }
+            pitch=1;
+        }else if size!=XZR{
+            pitch=1;offset=0;
+            self.seq(&[mul(X9,size,size),umulh(X10,size,size)])?;self.checked_product(t)?;
+            let bias=self.dest()?;self.take(mov_reg(bias,t))?;
+            if k==X0{self.take(ldr_uoff(Width::B64,X0,SP,slot_k?))?;}
+            self.seq(&[mul(X9,k,size),umulh(X10,k,size)])?;self.checked_product(t)?;
+            self.checked_add(t,bias,t)?;
+            let r=(self.word()?>>16)&31;col=self.stable(r)?;self.checked_add(t,t,r)?;
+        }else if self.word()?&0xff80_001f==movz(X0,0,0){
+            offset=self.const32(X0)?;
+            let mut keep=false;
+            let slot=if self.word()?==movz(X2,0,0){
+                self.seq(&[movz(X2,0,0),mov_reg(t,X0),mov_reg(X0,X2)])?;self.nz()?;
+                let q=self.spill(t,Width::B64)?;
+                if self.word()?==mov_reg(X12,t){
+                    self.reg(X12)?;self.read()?;keep=true;
+                }
+                q
+            }else{self.spill(X0,Width::B64)?};
+            if k==X0{self.take(ldr_uoff(Width::B64,X0,SP,slot_k?))?;}
+            else{self.take(mov_reg(X0,k))?;}
+            pitch=self.imm(X1)?;
+            self.take(mul(X9,X0,X1))?;
+            if self.word()?==movz(X10,0,0){self.read()?;}else{self.take(umulh(X10,X0,X1))?;}
+            let product=if split{X17}else{t};
+            self.checked_product(product)?;
+            if split{self.take(mov_reg(t,X17))?;}
+            let load=if keep{mov_reg(X0,X12)}else{ldr_uoff(Width::B64,X0,SP,slot)};
+            self.seq(&[mvn_reg(X0,product),mov_reg(X17,X0),load,cmp_reg(X0,X17)])?;
+            self.cond(Cond::Hi)?;self.seq(&[load,add_reg(product,X0,t)])?;
+            let r=(self.word()?>>16)&31;col=self.stable(r)?;
+            if split{
+                self.seq(&[mvn_reg(X0,r),mov_reg(X8,X0),cmp_reg(X17,X0)])?;
+                self.cond(Cond::Hi)?;self.take(add_reg(t,X17,r))?;
+            }else{self.checked_add(t,t,r)?;}
+        }else{
+            let bias=self.dest()?;offset=self.offset(bias)?;
+            if spill.is_some() && k==X0{
+                self.take(ldr_uoff(Width::B64,X0,SP,slot_k?))?;
+                pitch=self.imm(X1)?;
+                self.seq(&[mul(X9,X0,X1),umulh(X10,X0,X1)])?;
+                self.checked_product(t)?;self.checked_add(t,bias,t)?;
+            }else if self.word()?==mov_reg(X0,k){
+                self.read()?;pitch=self.imm(X1)?;
+                self.seq(&[mul(X9,X0,X1),movz(X10,0,0)])?;
+                self.checked_product(t)?;self.checked_add(t,bias,t)?;
+            }else{
+                pitch=self.imm(X1)?;
+                self.take(0x9b00_0000|(X1<<16)|(bias<<10)|(k<<5)|t)?;
+            }
+            let r=(self.word()?>>16)&31;col=self.stable(r)?;self.checked_add(t,t,r)?;
+        }
+        ensure(pitch>0 && self.span(t)?==bound && self.stream_base(t,byte)?==addr)?;
+        let mut acc=XZR;let mut slot=0;
+        if !fir && !byte {
+            self.seq(&[ldr_uoff(Width::B32,X0,SP,saved),fmov_from_gpr(false,0,X0),
+                fmov_from_gpr(false,1,X9),fmul(false,1,0,1),fmov_to_gpr(false,X0,1),mov_reg(X17,X0)])?;
+            slot=(self.word()?>>10)&4095;
+            self.seq(&[ldr_uoff(Width::B32,X0,SP,slot),mov_reg(X8,X0),fmov_from_gpr(false,0,X0),
+                fadd(false,0,0,1),fmov_to_gpr(false,X0,0)])?;
+            ensure(self.spill(X0,Width::B32)?==slot)?;
+        }else{
+            if byte {self.seq(&[sxt(Width::B8,X0,X9),ubfm64(X17,X0,0,31)])?;}
+            self.seq(&[ldr_uoff(Width::B32,X0,SP,saved),if byte {0x9b31_7c09}else{0x9b29_7c09},
+                sxt(Width::B32,X10,X9),cmp_reg(X9,X10),cset(X2,Cond::Ne)])?;
+            self.product_check()?;
+            if self.word()?&0xffc0_03ff==ldr_uoff(Width::B32,X0,SP,0){
+                slot=(self.read()?>>10)&4095;
+                self.seq(&[add_reg(X0,X0,X9)&0x7fff_ffff,mov_reg(t,X0),ldr_uoff(Width::B32,X1,SP,slot),
+                    cmp_reg(X0,X1)&0x7fff_ffff])?;
+            }else{
+                acc=(self.word()?>>5)&31;self.reg(acc)?;
+                self.seq(&[add_reg(X0,acc,X9)&0x7fff_ffff,mov_reg(t,X0)])?;
+                if self.word()?==sxt(Width::B32,X0,X0) {
+                    self.seq(&[sxt(Width::B32,X0,X0),sxt(Width::B32,X1,acc),cmp_reg(X0,X1)])?;
+                }else{self.take(cmp_reg(X0,acc)&0x7fff_ffff)?;}
+            }
+            self.seq(&[cset(X8,Cond::Lt),movz(X1,0,0)])?;
+            if self.word()?==sxt(Width::B32,X0,X9){
+                self.seq(&[sxt(Width::B32,X0,X9),sxt(Width::B32,X1,X1),cmp_reg(X0,X1),cset(X0,Cond::Lt),mov_reg(X17,X0)])?;
+            }else{self.take(ubfm64(X0,X9,31,31))?;}
+            self.take(cmp_reg(X8,X0))?;
+            self.cond(Cond::Ne)?;
+            if acc==XZR {ensure(self.spill(t,Width::B32)?==slot)?;}
+            else{self.take(ubfm64(acc,t,0,31))?;}
+        }
+        ensure(self.pc==end && top<end && self.disjoint())?;
+        Some(Dot{relative,index,size,count,addr,bound,lo,hi,row,factor,col,offset,pitch,byte,float:!fir && !byte,slot,acc})
+    }
+}
+
+pub(super) fn constant(p:&mut Prefix,r:u32,n:u32){
+    p.put(movz(r,n&65535,0));
+    if n>65535 {p.put(movk(r,n>>16,1));}
+}
+
+impl Dot {
+    #[partial]
+    fn prefix(self,p:&mut Prefix){
+        let i=self.index;
+        p.save(&[X0,X1,X2,X3,X4,X5,X9,X10,X16,X17]);
+        p.put(cmp_imm(i,0));p.guard(Cond::Ne);
+        let n=self.size;
+        if n!=XZR {p.put(cmp_imm(n,8));p.guard(Cond::Lo);p.put(cmp_imm(n,4095));p.guard(Cond::Hi);}
+        if self.hi!=0 {p.seq(&[self.hi|X9,cmp_imm(X9,0)]);p.guard(Cond::Ne);}
+        if self.row!=0 {
+            p.seq(&[self.row|X0,lsr_imm(X9,X0,32),cmp_imm(X9,0)]);p.guard(Cond::Ne);
+            if n==XZR {constant(p,X9,self.factor);p.put(mul(X0,X0,X9));}else{p.put(mul(X0,X0,n));}
+        }else{p.put(self.lo|X0);}
+        p.seq(&[lsr_imm(X9,X0,32),cmp_imm(X9,0)]);p.guard(Cond::Ne);
+        if n==XZR{constant(p,X1,self.offset);}else{p.put(mul(X1,n,n));}
+        if self.col!=0{
+            p.seq(&[self.col|X9,lsr_imm(X10,X9,32),cmp_imm(X10,0)]);p.guard(Cond::Ne);
+            p.put(add_reg(X1,X1,X9));
+        }
+        // With 32-bit starting indices and a 12-bit count, neither
+        // affine stream can wrap. Validate both exclusive end indices.
+        if n==XZR{constant(p,X2,self.pitch);}else{p.put(mov_reg(X2,n));}
+        p.seq(&[if n==XZR {movz(X9,self.count.wrapping_sub(1),0)}else{sub_imm(X9,n,1)},mul(X9,X9,X2),add_reg(X9,X1,X9),
+            add_imm(X9,X9,1),if n==XZR{add_imm(X10,X0,self.count)}else{add_reg(X10,X0,n)},cmp_reg(X9,X10),csel(X5,X9,X10,Cond::Hs),
+            self.bound|X4,cmp_reg(X5,X4)]);p.guard(Cond::Hi);
+        p.put(self.addr|X4);
+        if self.byte {p.put(adds_imm(X4,X4,8));p.guard(Cond::Hs);}
+        else{for r in [X0,X1,X2,X5] {p.put(lsl_imm(r,r,2));}}
+        p.separate(X4,X5,X9);
+        p.seq(&[add_reg(X0,X4,X0),add_reg(X1,X4,X1)]);
+        p.put(if self.acc==XZR {ldr_uoff(Width::B32,X3,SP,self.slot)}else{mov_reg(X3,self.acc)});
+        if self.float{
+            p.seq(&[0xd53b_4409,cmp_imm(X9,0)]);p.guard(Cond::Ne);
+            p.put(fmov_from_gpr(false,2,X3));
+        }
+        if self.byte {
+            // |i8*i8| <= 16384; 4095 such products fit even when
+            // accumulated in an arbitrary order starting from zero.
+            p.put(cmp_imm(X3,0));p.guard(Cond::Ne);
+        }
+        // Unroll only complete groups. A shorter checked tail restores all live-outs.
+        let block=if self.float || self.byte {4}else if self.count.wrapping_sub(1)%3==0 {3}else{1};
+        let rounds=self.count.wrapping_sub(1)/block;
+        if n==XZR{p.put(movz(X4,rounds,0));}else{p.seq(&[sub_imm(X4,n,1),lsr_imm(X4,X4,2),lsl_imm(X16,X4,2)]);}
+        let top=p.words.len();
+        if self.float {
+            // Parallel products, scalar additions in exact source order.
+            p.seq(&[0x0dc2_8021,0x0dc2_9021,0x4dc2_8021,0x4dc2_9021,0x3cc1_0400,
+                0x6e21_dc00,fadd(false,2,2,0),0x5e0c_0401,fadd(false,2,2,1),
+                0x5e14_0401,fadd(false,2,2,1),0x5e1c_0401,fadd(false,2,2,1)]);
+        } else if self.byte {
+            for _ in 0..4 {p.seq(&[0x38c0_1409,0x39c0_002a,add_reg(X1,X1,X2),0x1b0a_0d23]);}
+        } else {
+            // Until the commit there are no stores. A product or sum
+            // overflow restarts the original loop with its panic metadata.
+            for _ in 0..block {p.seq(&[0xb840_4409,0xb840_442a,0x9b2a_7d29,0xeb29_c13f]);p.guard(Cond::Ne);
+            p.put(0x2b09_0063);p.guard(Cond::Vs);}
+        }
+        p.put(sub_imm(X4,X4,1)|0x2000_0000);p.repeat(top,Cond::Ne);
+        if self.float{p.put(fmov_to_gpr(false,X3,2));}
+        p.put(if self.acc==XZR {str_uoff(Width::B32,X3,SP,self.slot)}else{mov_reg(self.acc,X3)});
+        p.put(if n==XZR{movz(i,rounds.wrapping_mul(block),0)}else{mov_reg(i,X16)});p.finish();
+    }
+}
+
+impl CodeBuf {
+    #[partial]
+    pub fn version_scalar_loops(&mut self){
+        let live=self.trace_live();
+        let mut plans=Vec::new();
+        for p in &self.patches {
+            if !matches!(p.kind,BranchKind::B){continue;}
+            let Some(Some(top))=self.labels.get(p.label).copied() else{continue;};
+            let end=p.word_idx;
+            if top>=end || end.wrapping_sub(top)<8 || end.wrapping_sub(top)>1800 {continue;}
+            if let Some(block)=self.unpack_words(top,end){plans.push((end,block));continue;}
+            if let Some(block)=self.scaled_dot(top,end){plans.push((top,block));continue;}
+            if let Some(block)=self.nibble_dot(top,end){plans.push((top,block));continue;}
+            if let Some(block)=self.pack_words(top,end){plans.push((end,block));continue;}
+            if let Some(block)=self.affine_reduce(top,end,live.get(top).copied().unwrap_or(u32::MAX)){plans.push((top,block));continue;}
+            if let Some(block)=self.centered_panel(top,end){plans.push((top,block));continue;}
+            if let Some(block)=self.variable_digits(top,end){plans.push((top,block));continue;}
+            if let Some(block)=self.minimum_loop(top,end){plans.push((top,block));continue;}
+            if let Some(block)=self.adjacent_pairs(top,end){plans.push((top,block));continue;}
+            if let Some(block)=self.grouped_numbers(top,end){plans.push((top,block));continue;}
+            if let Some(block)=self.token_loop(top,end){plans.push((top,block));continue;}
+            if let Some(block)=self.packed_stream(top,end){plans.push((top,block));continue;}
+            if let Some(block)=self.panel(top,end){plans.push((top,block));continue;}
+            let mut s=Scan{code:&self.words,pc:top,frame:self.frame,used:0x3073f,invariant:0,writes:Vec::new(),loads:Vec::new()};
+            let mut pre=Prefix::new();let mut filter=false;
+            let mut bytes=Scan{code:&self.words,pc:top,frame:self.frame,used:0x23f,invariant:0,writes:Vec::new(),loads:Vec::new()};
+            let mut fb=Scan{code:&self.words,pc:top,frame:self.frame,used:0x73f,invariant:0,writes:Vec::new(),loads:Vec::new()};
+            let simple=bytes.byte_runs(end,&mut pre).is_some() || fb.feedback(end,&mut pre).is_some();
+            if !simple && end-top<20{continue;}
+            if !simple{
+            if let Some(dot)=s.dot(top,end){dot.prefix(&mut pre);}else{
+                let mut a=Scan{code:&self.words,pc:top,frame:self.frame,used:0x3073f,invariant:0,writes:Vec::new(),loads:Vec::new()};
+                if a.axpy(end,&mut pre).is_none(){
+                    let mut f=Scan{code:&self.words,pc:top,frame:self.frame,used:0,invariant:0,writes:Vec::new(),loads:Vec::new()};
+                    if f.filter_bytes(end,&mut pre,&self.fixups).is_some(){filter=true;}
+                    else{
+                        pre=Prefix::new();
+                        let mut g=Scan{code:&self.words,pc:top,frame:self.frame,used:0xb03,invariant:0,writes:Vec::new(),loads:Vec::new()};
+                        if g.recurrence(end,&mut pre).is_none(){
+                            pre=Prefix::new();
+                            let mut h=Scan{code:&self.words,pc:top,frame:self.frame,used:0x3073f,invariant:0,writes:Vec::new(),loads:Vec::new()};
+                            if self.words.get(top).copied().unwrap_or(0)&0xffc0_03fe==ldr_uoff(Width::B64,X0,SP,0){
+                                if h.indirect(end,&mut pre).is_none(){continue;}
+                            }else if self.words.get(top).copied().unwrap_or(0)&0xff80_001f==movz(X1,0,0){
+                                if h.fields_map(end,&mut pre).is_none(){continue;}
+                            }else if h.mixed(end,&mut pre).is_none(){continue;}
+                        }
+                    }
+                }
+            }
+            }
+            if self.fixups.iter().any(|f|f.word_idx.wrapping_add(1)>=top && f.word_idx<=end && (!filter || f.word_idx<top))
+                || self.patches.iter().any(|q|matches!(self.labels.get(q.label),Some(Some(d)) if *d>top && *d<=end
+                    && !(filter && q.word_idx>=top && q.word_idx.wrapping_add(2)==*d
+                        && self.words.get(q.word_idx)==Some(&cbnz(X1,2)) && self.words.get(*d)==Some(&udiv(X0,X0,X1)))
+                    || (*d==top && q.word_idx>=top && q.word_idx<end))) {continue;}
+
+            plans.push((top,pre));
+        }
+        // Plan against the original stream. Compact it and insert prefixes
+        // together so branch targets, including the scalar tails, stay valid.
+        let drop=self.shrink_guards();
+        let room=plans.iter().map(|(_,p)|p.words.len()).sum::<usize>();
+        if self.words.len().saturating_add(room)>8100 {plans.clear();}
+        let mut out=Vec::new();let mut now=Vec::new();
+        for (pc,&word) in self.words.iter().enumerate(){
+            for (at,p) in &plans {if pc==*at {out.extend_from_slice(&p.words);}}
+            now.push(out.len());if drop.get(pc)!=Some(&true){out.push(word);}
+        }
+        if out.len()>8100{return;}
+        self.versions+=plans.len();now.push(out.len());self.reindex(&now);self.words=out;
+    }
+}
