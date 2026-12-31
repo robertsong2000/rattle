@@ -1,0 +1,44 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use std::io::{self, Read, Write};
+use std::time::Instant;
+
+// Internal input protocol for fixed, generated fixtures only.
+fn run_htable(a: &[i32],len: usize,width: usize) {
+    let mut out: Vec<i32> = vec![0; 32768];
+    let used: usize = 32768;
+    let mut table: Vec<i32> = vec![0; 65536];
+    let start=Instant::now();
+    for i in 0..32768usize {
+        let mut p: usize = ((a[i]) as usize)%65536;
+        while table[p]!=0 { p=(p+1)%65536; }
+        table[p]=a[i];
+    }
+    for i in 0..32768usize {
+        let k: i32 = a[i+32768];
+        let mut p: usize = ((k) as usize)%65536;
+        while table[p]!=0 && table[p]!=k { p=(p+1)%65536; }
+        if table[p]==k { out[i]=1; }
+    }
+    eprintln!("{}",start.elapsed().as_nanos());
+
+    let mut bytes=Vec::new();
+        for q in 0..used { bytes.extend_from_slice(&out[q].to_le_bytes()); }
+        io::stdout().write_all(&bytes).unwrap();
+}
+fn main(){
+    let mut buf=Vec::new();
+    io::stdin().read_to_end(&mut buf).unwrap();
+    let width=u32::from_le_bytes([buf[4],buf[5],buf[6],buf[7]]) as usize;
+    let data=&buf[8..];
+    match buf[0] {
+        0 => { let mut a = Vec::new();
+            let mut i=0usize;
+            while i<data.len() {
+                a.push(i32::from_le_bytes([data[i+0],data[i+1],data[i+2],data[i+3]]));
+                i+=4;
+            } run_htable(&a,a.len(),width); }
+        _ => panic!("bad selector"),
+    }
+}

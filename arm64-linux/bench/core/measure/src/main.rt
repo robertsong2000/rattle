@@ -1,0 +1,286 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use std::io::{self, Read, Write};
+use std::time::Instant;
+
+// Internal input protocol for fixed, generated fixtures only.
+fn floats(data: &[u8]) -> Vec<f32> {
+    let mut a = Vec::new();
+    let mut i = 0usize;
+    while i < data.len() {
+        let w = u32::from_le_bytes([data[i], data[i+1], data[i+2], data[i+3]]);
+        a.push(f32::from_bits(w));
+        i += 4;
+    }
+    a
+}
+
+fn fpout(a: &[f32]) {
+    let mut bytes = Vec::new();
+    for &v in a { bytes.extend_from_slice(&v.to_bits().to_le_bytes()); }
+    io::stdout().write_all(&bytes).unwrap();
+}
+
+fn intout(a: &[i32]) {
+    let mut bytes = Vec::new();
+    for &v in a { bytes.extend_from_slice(&v.to_le_bytes()); }
+    io::stdout().write_all(&bytes).unwrap();
+}
+
+fn fp32(data: &[u8]) {
+    let a = floats(data);
+    let n = 160usize;
+    let mut out = vec![0.0f32; n*n];
+    let t = Instant::now();
+    for i in 0..n {
+        for j in 0..n {
+            let mut acc = 0.0f32;
+            for k in 0..n { acc += a[i*n+k] * a[n*n+k*n+j]; }
+            out[i*n+j] = acc;
+        }
+    }
+    eprintln!("{}", t.elapsed().as_nanos());
+    fpout(&out);
+}
+
+fn int8(a: &[u8]) {
+    let n = 160usize;
+    let mut out = vec![0i32; n*n];
+    let t = Instant::now();
+    for i in 0..n {
+        for j in 0..n {
+            let mut acc = 0i32;
+            for k in 0..n {
+                acc += (a[i*n+k] as i8 as i32) * (a[n*n+k*n+j] as i8 as i32);
+            }
+            out[i*n+j] = acc;
+        }
+    }
+    eprintln!("{}", t.elapsed().as_nanos());
+    intout(&out);
+}
+
+fn gray(a: &[u8]) {
+    let mut out = vec![0u8; a.len()/3];
+    let t = Instant::now();
+    for i in 0..out.len() {
+        let j = 3*i;
+        out[i] = ((77 * a[j] as u32 + 150 * a[j+1] as u32 + 29 * a[j+2] as u32 + 128) >> 8) as u8;
+    }
+    eprintln!("{}", t.elapsed().as_nanos());
+    io::stdout().write_all(&out).unwrap();
+}
+
+// Q8 top-left coordinates, 1280x720 to 800x450.
+fn resize(a: &[u8]) {
+    let mut out = vec![0u8; 800*450];
+    let t = Instant::now();
+    for y in 0..450usize {
+        let v = y*720*256/450;
+        let dy = (v & 255) as u32;
+        for x in 0..800usize {
+            let u = x*1280*256/800;
+            let dx = (u & 255) as u32;
+            let p = (v >> 8)*1280 + (u >> 8);
+            let top = (256-dx)*a[p] as u32 + dx*a[p+1] as u32;
+            let bot = (256-dx)*a[p+1280] as u32 + dx*a[p+1281] as u32;
+            out[y*800+x] = (((256-dy)*top + dy*bot + 32768) >> 16) as u8;
+        }
+    }
+    eprintln!("{}", t.elapsed().as_nanos());
+    io::stdout().write_all(&out).unwrap();
+}
+
+fn conv(a: &[u8]) {
+    let mut out = vec![0i32; 638*478];
+    let t = Instant::now();
+    for y in 0..478usize {
+        for x in 0..638usize {
+            let mut acc = 0i32;
+            for dy in 0..3usize {
+                for dx in 0..3usize {
+                    acc += (a[(y+dy)*640+x+dx] as i32) * (a[640*480+dy*3+dx] as i8 as i32);
+                }
+            }
+            out[y*638+x] = acc;
+        }
+    }
+    eprintln!("{}", t.elapsed().as_nanos());
+    intout(&out);
+}
+
+fn memory(a: &[u8], compare: bool) {
+    let n = if compare { a.len()/2 } else { a.len() };
+    let mut out = vec![0u8; n];
+    if compare { out.copy_from_slice(&a[n..]); }
+    let t = Instant::now();
+    if compare {
+        let mut count = 0usize;
+        for i in 0..n {
+            if a[i] != out[i] { count += 1; }
+        }
+        eprintln!("{}", t.elapsed().as_nanos());
+        io::stdout().write_all(&count.to_le_bytes()).unwrap();
+    } else {
+        out.copy_from_slice(a);
+        eprintln!("{}", t.elapsed().as_nanos());
+        io::stdout().write_all(&out).unwrap();
+    }
+}
+
+fn quick(a: &mut [i32], lo: usize, hi: usize) {
+    if hi-lo < 2 { return; }
+    let pivot = a[lo+(hi-lo)/2];
+    let mut i = lo;
+    let mut j = hi;
+    while i < j {
+        while i < j && a[i] < pivot { i += 1; }
+        while i < j && a[j-1] > pivot { j -= 1; }
+        if i < j {
+            j -= 1;
+            let v = a[i];
+            a[i] = a[j];
+            a[j] = v;
+            i += 1;
+        }
+    }
+    if j > lo { quick(a,lo,j); }
+    if i < hi { quick(a,i,hi); }
+}
+
+fn sort(data: &[u8]) {
+    let mut a = Vec::new();
+    let mut i = 0usize;
+    while i < data.len() {
+        a.push(i32::from_le_bytes([data[i],data[i+1],data[i+2],data[i+3]]));
+        i += 4;
+    }
+    let n = a.len();
+    let t = Instant::now();
+    quick(&mut a,0,n);
+    eprintln!("{}", t.elapsed().as_nanos());
+    intout(&a);
+}
+
+// Fixed-string grep. Emit matching line numbers once per line.
+fn grep(a: &[u8]) {
+    let mut ids = Vec::new();
+    let t = Instant::now();
+    let mut line = 1i32;
+    let mut matched = false;
+    for i in 0..a.len() {
+        if a[i] == 10 {
+            line += 1;
+            matched = false;
+        } else if !matched && a[i] == b'E' && i+5 <= a.len() && &a[i..i+5] == b"ERROR" {
+            ids.push(line);
+            matched = true;
+        }
+    }
+    eprintln!("{}", t.elapsed().as_nanos());
+    intout(&ids);
+}
+
+fn fft(data: &[u8]) {
+    let mut v = floats(data);
+    let n = 65536usize;
+    let t = Instant::now();
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 { j ^= bit; bit >>= 1; }
+        j ^= bit;
+        if i < j {
+            for k in 0..2usize {
+                let temp = v[2*i+k];
+                v[2*i+k] = v[2*j+k];
+                v[2*j+k] = temp;
+            }
+        }
+    }
+    let mut m = 2usize;
+    while m <= n {
+        let mut start = 0usize;
+        while start < n {
+            for k in 0..m/2 {
+                let i = 2*(start+k);
+                let h = i+m;
+                let w = 2*(n+k*(n/m));
+                let re = v[h]*v[w]-v[h+1]*v[w+1];
+                let im = v[h]*v[w+1]+v[h+1]*v[w];
+                let x = v[i];
+                let y = v[i+1];
+                v[i] = x+re;
+                v[i+1] = y+im;
+                v[h] = x-re;
+                v[h+1] = y-im;
+            }
+            start += m;
+        }
+        m *= 2;
+    }
+    eprintln!("{}", t.elapsed().as_nanos());
+    fpout(&v[..2*n]);
+}
+
+// JSONL schema: id (non-negative integer), ok (boolean), name (ASCII string).
+fn expect(a: &[u8], pos: usize, key: &[u8]) -> usize {
+    let end = pos+key.len();
+    assert!(&a[pos..end] == key);
+    end
+}
+
+fn json(a: &[u8]) {
+    let mut fields = Vec::new();
+    let mut p = 0usize;
+    let t = Instant::now();
+    while p < a.len() {
+        p = expect(a,p,b"{\"id\":");
+        let mut id = 0i32;
+        assert!(a[p] >= 48 && a[p] <= 57);
+        while a[p] >= 48 && a[p] <= 57 {
+            id = id*10 + (a[p]-48) as i32;
+            p += 1;
+        }
+        p = expect(a,p,b",\"ok\":");
+        let flag = if a[p] == b't' { p = expect(a,p,b"true"); 1i32 }
+            else { p = expect(a,p,b"false"); 0i32 };
+        p = expect(a,p,b",\"name\":\"");
+        let mut checksum = 0i32;
+        while a[p] != 34 {
+            if a[p] == 92 {
+                p += 1;
+                assert!(a[p] == 34 || a[p] == 92);
+            }
+            checksum += a[p] as i32;
+            p += 1;
+        }
+        p = expect(a,p,b"\"}\n");
+        fields.push(id);
+        fields.push(flag);
+        fields.push(checksum);
+    }
+    eprintln!("{}", t.elapsed().as_nanos());
+    intout(&fields);
+}
+
+fn main() {
+    let mut data = Vec::new();
+    io::stdin().read_to_end(&mut data).unwrap();
+    let a = &data[1..];
+    match data[0] {
+        3 => json(a),
+        4 => fp32(a),
+        5 => int8(a),
+        6 => gray(a),
+        7 => resize(a),
+        8 => memory(a,false),
+        9 => sort(a),
+        10 => grep(a),
+        11 => fft(a),
+        12 => conv(a),
+        13 => memory(a,true),
+        _ => panic!("unknown case"),
+    }
+}

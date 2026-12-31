@@ -1,0 +1,172 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use std::io::{self, Read, Write};
+use std::time::Instant;
+
+// Benchmark harness for the fixed, trusted inputs in stage/data only.
+
+fn main(){
+    let mut buf=Vec::new();
+    io::stdin().read_to_end(&mut buf).unwrap();
+    let size=buf.len();
+    assert!(size>0 && size<33554432);
+    let a=&buf[..];let len=size;
+    let start=Instant::now();
+
+    let mut base: Vec<usize> = vec![0; 29];
+    base[0]=3;
+    base[1]=4;
+    base[2]=5;
+    base[3]=6;
+    base[4]=7;
+    base[5]=8;
+    base[6]=9;
+    base[7]=10;
+    base[8]=11;
+    base[9]=13;
+    base[10]=15;
+    base[11]=17;
+    base[12]=19;
+    base[13]=23;
+    base[14]=27;
+    base[15]=31;
+    base[16]=35;
+    base[17]=43;
+    base[18]=51;
+    base[19]=59;
+    base[20]=67;
+    base[21]=83;
+    base[22]=99;
+    base[23]=115;
+    base[24]=131;
+    base[25]=163;
+    base[26]=195;
+    base[27]=227;
+    base[28]=258;
+
+    let mut lookup: Vec<usize> = vec![0; 512];
+    for i in 0..288 {
+        let mut code: usize = 0;
+        let mut width: usize = 8;
+        if i<144 { code=48+i; } else if i<256 { code=i+256; width=9; } else if i<280 { code=i-256; width=7; } else { code=i-88; }
+        let mut rev: usize = 0;
+        for j in 0..width { rev=2*rev+code%2; code/=2; }
+        while rev<512 { lookup[rev]=i+512*width; rev+=1usize<<width; }
+    }
+    let w: usize = ((a[18]) as usize)*256+((a[19]) as usize);
+    let h: usize = ((a[22]) as usize)*256+((a[23]) as usize);
+    assert!(a[24]==8 && a[25]==0 && a[37]==73);
+    let n: usize = (w+1)*h;
+    let mut data: Vec<u8> = vec![0; n];
+    let mut bit: usize = 344;
+    let mut pos: usize = 0;
+    let mut last: usize = 0;
+    while last==0 {
+        let tag: usize = (((((a[bit/8]) as usize)+256*((a[bit/8+1]) as usize)+65536*((a[bit/8+2]) as usize))>>(bit%8))&(7)); bit+=3; last=tag%2;
+        if tag/2==0 {
+            let p: usize = (bit+7)/8;
+            let count: usize = ((a[p]) as usize)+256*((a[p+1]) as usize);
+            for i in 0..count { data[pos+i]=a[p+4+i]; }
+            pos+=count; bit=(p+4+count)*8;
+        } else {
+            assert!(tag/2==1);
+            while bit<len*8 {
+                let pair: usize = lookup[(((((a[bit/8]) as usize)+256*((a[bit/8+1]) as usize)+65536*((a[bit/8+2]) as usize))>>(bit%8))&(511))]; bit+=pair/512;
+                let sym: usize = pair%512;
+                if sym<256 { data[pos]=((sym) as u8); pos+=1; }
+                else if sym==256 { break; }
+                else {
+                    let id: usize = sym-257;
+                    let mut count: usize = base[id];
+                    if id>=8 && id<28 {
+                        let eb: usize = id/4-1;
+                        count+=(((((a[bit/8]) as usize)+256*((a[bit/8+1]) as usize)+65536*((a[bit/8+2]) as usize))>>(bit%8))&((1usize<<eb)-1)); bit+=eb;
+                    }
+                    let mut v: usize = (((((a[bit/8]) as usize)+256*((a[bit/8+1]) as usize)+65536*((a[bit/8+2]) as usize))>>(bit%8))&(31)); bit+=5;
+                    let mut d: usize = 0;
+                    for j in 0..5 { d=2*d+v%2; v/=2; }
+                    let mut dist: usize = d+1;
+                    if d>=4 {
+                        let eb: usize = d/2-1;
+                        dist=((2+d%2)<<eb)+1+(((((a[bit/8]) as usize)+256*((a[bit/8+1]) as usize)+65536*((a[bit/8+2]) as usize))>>(bit%8))&((1usize<<eb)-1)); bit+=eb;
+                    }
+                    assert!(dist<=pos);
+                    for i in 0..count { data[pos]=data[pos-dist]; pos+=1; }
+                }
+            }
+        }
+    }
+    assert!(pos==n);
+    let blocks: usize = (n+65534)/65535;
+    let plen: usize = 6+5*blocks+n;
+    let used: usize = 57+plen;
+    let mut out: Vec<u8> = vec![0; used];
+    for i in 0..33 { out[i]=a[i]; }
+    for i in 0..4 { out[33+i]=(((plen>>(24-i*8))&255) as u8); out[37+i]=a[37+i]; }
+    for i in 0..12 { out[used-12+i]=a[len-12+i]; }
+    out[41]=120; out[42]=1;
+    for y in 0..h {
+        let p: usize = y*(w+1);
+        let filter: u8 = data[p]; data[p]=1;
+        let mut left: i32 = 0;
+        let mut diag: i32 = 0;
+        for x in 1..w+1 {
+            let mut up: i32 = 0;
+            if y!=0 { up=((data[p+x-w-1]) as i32); }
+            let mut pred: i32 = 0;
+            if filter==1 { pred=left; }
+            if filter==2 { pred=up; }
+            if filter==3 { pred=(left+up)/2; }
+            if filter==4 {
+                let mut da: i32 = up-diag;
+                let mut db: i32 = left-diag;
+                let mut dc: i32 = da+db;
+                if da<0 { da=0-da; }
+                if db<0 { db=0-db; }
+                if dc<0 { dc=0-dc; }
+                if da<=db && da<=dc { pred=left; } else if db<=dc { pred=up; } else { pred=diag; }
+            }
+            left=(((data[p+x]) as i32)+pred)&255;
+            data[p+x]=((left) as u8); diag=up;
+        }
+    }
+    for y in 0..h {
+        let p: usize = y*(w+1);
+        let mut left: i32 = 0;
+        for x in 1..w+1 {
+            let val: i32 = ((data[p+x]) as i32);
+            data[p+x]=(((256+val-left)&255) as u8); left=val;
+        }
+    }
+    let mut s: usize = 1;
+    let mut t: usize = 0;
+    let mut q: usize = 43;
+    for j in 0..blocks {
+        let mut count: usize = n-j*65535;
+        if count>65535 { count=65535; } else { out[q]=1; }
+        out[q+1]=((count%256) as u8); out[q+2]=((count/256) as u8);
+        out[q+3]=255-out[q+1]; out[q+4]=255-out[q+2]; q+=5;
+        for i in 0..count {
+            let val: u8 = data[j*65535+i];
+            out[q]=val; q+=1;
+            s=(s+((val) as usize))%65521; t=(t+s)%65521;
+        }
+    }
+    out[q]=((t/256) as u8); out[q+1]=((t%256) as u8); out[q+2]=((s/256) as u8); out[q+3]=((s%256) as u8); q+=4;
+    let mut tab: Vec<u32> = vec![0; 256];
+    for i in 0..256 {
+        let mut val: u32 = ((i) as u32);
+        for j in 0..8 {
+            if val%2==1 { val=(val>>1)^3988292384u32; } else { val=val>>1; }
+        }
+        tab[i]=val;
+    }
+    let mut crc: u32 = 4294967295u32;
+    for i in 37..q { crc=(crc>>8)^tab[(((crc^((out[i]) as u32))&255) as usize)]; }
+    crc=crc^4294967295u32;
+    for i in 0..4 { out[q+i]=(((crc>>(24-i*8))&255) as u8); }
+
+    eprintln!("{}",start.elapsed().as_nanos());
+    io::stdout().write_all(&out[..used]).unwrap();
+}

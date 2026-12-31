@@ -1,0 +1,31 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use std::io::{self, Read, Write};
+use std::time::Instant;
+
+// Internal input protocol for fixed, generated fixtures only.
+fn main(){
+    let mut input=Vec::new();
+    io::stdin().read_to_end(&mut input).unwrap();
+    let a=&input[..];
+    let len=a.len();
+    assert!(len==34880);
+    let mut out: Vec<u8> = vec![0; 397];
+    let mut hidden: Vec<i32> = vec![0; 128];
+    for t in 0..397usize {
+        for j in 0..128usize {
+            let mut v: i32 = 0;
+            for k in 0..64usize { v+=(((a[9472+t*64+k]) as i32)-8)*((((a[j*64+k]) as i8)) as i32); }
+            if v<0 { v=0; }
+            hidden[j]=v;
+        }
+        let mut best: i32 = -1000000000;
+        for c in 0..10usize {
+            let mut score: i32 = 0;
+            for j in 0..128usize { score+=hidden[j]*((((a[8192+c*128+j]) as i8)) as i32); }
+            if score>best { best=score; out[t]=((c) as u8); }
+        }
+    }
+    io::stdout().write_all(&out).unwrap();
+}

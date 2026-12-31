@@ -1,0 +1,50 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use std::io::{self, Read, Write};
+use std::time::Instant;
+
+// Internal input protocol for fixed, generated fixtures only.
+fn calc_yuv(a: &[u8],out: &mut [i32],n: usize,y: usize,x: usize) {
+let l: i32 = 298*(((a[x]) as i32)-16);
+let u: i32 = ((a[n+x]) as i32)-128;
+let v: i32 = ((a[2*n+x]) as i32)-128;
+let mut c0: i32 = (l+409*v+128)>>8;
+if c0<0 { c0=0; }
+if c0>255 { c0=255; }
+out[x*3+0]=c0;
+let mut c1: i32 = (l-100*u-208*v+128)>>8;
+if c1<0 { c1=0; }
+if c1>255 { c1=255; }
+out[x*3+1]=c1;
+let mut c2: i32 = (l+516*u+128)>>8;
+if c2<0 { c2=0; }
+if c2>255 { c2=255; }
+out[x*3+2]=c2;
+
+}
+fn run_yuv(a: &[u8],len: usize,width: usize) {
+    let n: usize = 307200;
+    let used: usize = 921600;
+    let mut out: Vec<i32> = vec![0; used];
+    let start=Instant::now();
+    let y: usize = 0;
+    for x in 0..n {
+    calc_yuv(a,&mut out,n,y,x);
+    }
+    eprintln!("{}",start.elapsed().as_nanos());
+
+    let mut bytes=Vec::new();
+        for q in 0..used { bytes.extend_from_slice(&out[q].to_le_bytes()); }
+        io::stdout().write_all(&bytes).unwrap();
+}
+fn main(){
+    let mut buf=Vec::new();
+    io::stdin().read_to_end(&mut buf).unwrap();
+    let width=u32::from_le_bytes([buf[4],buf[5],buf[6],buf[7]]) as usize;
+    let data=&buf[8..];
+    match buf[0] {
+        0 => { let a = data; run_yuv(&a,a.len(),width); }
+        _ => panic!("bad selector"),
+    }
+}

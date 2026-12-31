@@ -1,0 +1,137 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use std::io::{self, Read, Write};
+use std::time::Instant;
+
+// Benchmark harness for the fixed, trusted inputs in stage/data only.
+
+fn main(){
+    let mut buf=Vec::new();
+    io::stdin().read_to_end(&mut buf).unwrap();
+    let size=buf.len();
+    assert!(size>0 && size<33554432);
+    let len=size/4;let mut a=Vec::new();for z in 0..len { let i=z*4; a.push(f32::from_le_bytes([buf[i],buf[i+1],buf[i+2],buf[i+3]])); }
+    let start=Instant::now();
+
+    let n: usize = ((a[0]) as usize);
+    let used: usize = n*256;
+    let mut x: Vec<f32> = vec![0.0; n*64];
+    let mut z: Vec<f32> = vec![0.0; n*64];
+    let mut qkv: Vec<f32> = vec![0.0; n*192];
+    let mut ctx: Vec<f32> = vec![0.0; n*64];
+    let mut score: Vec<f32> = vec![0.0; n];
+    let mut out: Vec<f32> = vec![0.0; used];
+    for i in 0..n {
+        let tok: usize = ((a[len-n+i]) as usize);
+        for j in 0..64usize { x[i*64+j]=a[1+tok*64+j]+a[16385+i*64+j]; }
+    }
+    let mut p: usize = 24577;
+    for layer in 0..2usize {
+
+    for b in 0..n {
+        let mut mean: f32 = 0.0f32; let mut var: f32 = 0.0f32;
+        for r in 0..64usize { mean+=x[b*64+r]; }
+        mean=mean/64.0f32;
+        for r in 0..64usize { let diff: f32 = x[b*64+r]-mean; var+=diff*diff; }
+        var=var/64.0f32+0.00001f32;
+        let mut scale: f32 = 1.0f32;
+        for j in 0..12usize { scale=(scale+var/scale)*0.5f32; }
+        for r in 0..64usize { z[b*64+r]=(x[b*64+r]-mean)/scale; }
+    }
+
+    for b in 0..n {
+        for r in 0..192usize {
+            let mut dot: f32 = 0.0f32;
+            for t in 0..64usize { dot+=z[b*64+t]*a[p+r*64+t]; }
+
+            qkv[b*192+r]=dot;
+        }
+    }
+    p+=12288;
+
+    for h in 0..4usize {
+        for i in 0..n {
+            let mut high: f32 = -100000.0f32;
+            for j in 0..i+1 {
+                let mut s: f32 = 0.0f32;
+                for r in 0..16usize { s+=qkv[i*192+h*16+r]*qkv[j*192+64+h*16+r]; }
+                s=s*0.25f32;
+                if s>high { high=s; }
+                score[j]=s;
+            }
+            let mut total: f32 = 0.0f32;
+            for j in 0..i+1 {
+                let mut d: f32 = score[j]-high;
+                if d< -32.0f32 { d= -32.0f32; }
+                d=d/64.0f32;
+                let mut v: f32 = 1.0f32;
+                for k in 0..8usize { v=1.0f32+v*d/((8-k) as f32); }
+                for k in 0..6usize { v=v*v; }
+                score[j]=v;
+                total+=v;
+            }
+            for r in 0..16usize {
+                let mut s: f32 = 0.0f32;
+                for j in 0..i+1 { s+=score[j]*qkv[j*192+128+h*16+r]; }
+                ctx[i*64+h*16+r]=s/total;
+            }
+        }
+    }
+
+    for b in 0..n {
+        for r in 0..64usize {
+            let mut dot: f32 = 0.0f32;
+            for t in 0..64usize { dot+=ctx[b*64+t]*a[p+r*64+t]; }
+
+            x[b*64+r]+=dot;
+        }
+    }
+    p+=4096;
+
+    for b in 0..n {
+        let mut mean: f32 = 0.0f32; let mut var: f32 = 0.0f32;
+        for r in 0..64usize { mean+=x[b*64+r]; }
+        mean=mean/64.0f32;
+        for r in 0..64usize { let diff: f32 = x[b*64+r]-mean; var+=diff*diff; }
+        var=var/64.0f32+0.00001f32;
+        let mut scale: f32 = 1.0f32;
+        for j in 0..12usize { scale=(scale+var/scale)*0.5f32; }
+        for r in 0..64usize { z[b*64+r]=(x[b*64+r]-mean)/scale; }
+    }
+
+    for b in 0..n {
+        for r in 0..128usize {
+            let mut dot: f32 = 0.0f32;
+            for t in 0..64usize { dot+=z[b*64+t]*a[p+r*64+t]; }
+            if dot<0.0f32 { dot=0.0f32; }
+            qkv[b*128+r]=dot;
+        }
+    }
+    p+=8192;
+
+    for b in 0..n {
+        for r in 0..64usize {
+            let mut dot: f32 = 0.0f32;
+            for t in 0..128usize { dot+=qkv[b*128+t]*a[p+r*128+t]; }
+
+            x[b*64+r]+=dot;
+        }
+    }
+    p+=8192;
+    }
+
+    for b in 0..n {
+        for r in 0..256usize {
+            let mut dot: f32 = 0.0f32;
+            for t in 0..64usize { dot+=x[b*64+t]*a[p+r*64+t]; }
+
+            out[b*256+r]=dot;
+        }
+    }
+    p+=16384;
+
+    eprintln!("{}",start.elapsed().as_nanos());
+    let mut bytes=Vec::new();for q in 0..used { bytes.extend_from_slice(&out[q].to_le_bytes()); }
+    io::stdout().write_all(&bytes).unwrap();
+}

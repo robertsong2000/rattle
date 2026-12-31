@@ -1,0 +1,9 @@
+{
+  "data/integral": "edeff80b05446c692c6322f5c8ae2b2bb7da323d8536a16497641990b43e1a32",
+  "data/lu": "f8b58357b8732eb78f5a89d61973f76386a2ea010e8105a7e91b17fc171fb1b8",
+  "exact/integral.ref": "c61f61aca0addc1b7d18d2dc74dbd853d88c46a5fe7c3d5a3ac51c31c06453a6",
+  "exact/lu.ref": "e6e48feeb23c452577d40dbb09b779278ba7f43a8b108992757d1249ef011bdc",
+  "lu_diff/lu.ref": "e6e48feeb23c452577d40dbb09b779278ba7f43a8b108992757d1249ef011bdc",
+  "original/integral.ref": "c61f61aca0addc1b7d18d2dc74dbd853d88c46a5fe7c3d5a3ac51c31c06453a6",
+  "original/lu.ref": "e6e48feeb23c452577d40dbb09b779278ba7f43a8b108992757d1249ef011bdc"
+}

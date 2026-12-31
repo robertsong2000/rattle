@@ -1,0 +1,37 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use std::io::{self, Read, Write};
+use std::time::Instant;
+
+// Internal input protocol for fixed, generated fixtures only.
+fn main(){
+    let mut input=Vec::new();
+    io::stdin().read_to_end(&mut input).unwrap();
+    let a=&input[..];
+    let len=a.len();
+    assert!(len==4194218);
+    let mut out: Vec<u8> = vec![0; 1024];
+    let mut buckets: Vec<i32> = vec![0; 256];
+    let mut i: usize = 0;
+    while i<len {
+        while a[i]!=45 { i+=1; }
+        i+=1;
+        let pos: usize = 4*((((a[i]) as usize)-48)*10+((a[i+1]) as usize)-48);
+        i+=2;
+        buckets[pos]+=1;
+        for f in 1..4usize {
+            while a[i]!=58 { i+=1; }
+            i+=1; let mut v: i32 = 0;
+            while a[i]>=48 && a[i]<=57 { v=v*10+((a[i]) as i32)-48; i+=1; }
+            if f==1 { if v>=400 { buckets[pos+1]+=1; } }
+            else { buckets[pos+f]+=v; }
+        }
+        while a[i]!=10 { i+=1; }
+        i+=1;
+    }
+    for b in 0..256usize {
+        for j in 0..4usize { out[4*b+j]=(((buckets[b]>>(8*j))&255) as u8); }
+    }
+    io::stdout().write_all(&out).unwrap();
+}

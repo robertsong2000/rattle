@@ -1,0 +1,63 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use std::io::{self, Read, Write};
+use std::time::Instant;
+
+// Benchmark harness for the fixed, trusted inputs in stage/data only.
+fn readf(a:&[u8],i:usize)->f32 { f32::from_le_bytes([a[i],a[i+1],a[i+2],a[i+3]]) }
+fn main(){
+    let mut buf=Vec::new();
+    io::stdin().read_to_end(&mut buf).unwrap();
+    let size=buf.len();
+    assert!(size>0 && size<33554432);
+    let a=&buf[..];let len=size;
+    let start=Instant::now();
+
+    let mode: usize = ((a[0]) as usize);
+    let used: usize = ((a[4]) as usize)+256*((a[5]) as usize);
+    let mut x: Vec<f32> = vec![0.0; 2048];
+    for i in 0..2048usize { x[i]=readf(a,8+i*4); }
+    let mut out: Vec<f32> = vec![0.0; used];
+    let mut lut: Vec<f32> = vec![0.0; 32];
+    lut[0]=0.000000059604644775390625f32;
+    lut[1]=lut[0];
+    for i in 2..32usize { lut[i]=lut[i-1]*2.0f32; }
+    let off: usize = 8200+used*128;
+    for row in 0..used {
+        let mut sum: f32 = 0.0f32;
+        if mode==16 {
+            for k in 0..2048usize {
+                let p: usize = 8200+2*(row*2048+k);
+                let hi: usize = ((a[p+1]) as usize);
+                let power: usize = (hi>>2)&31;
+                let mut q: i32 = ((a[p]) as i32)+((hi&3) as i32)*256;
+                if power!=0 { q+=1024; }
+                if hi>=128 { q=0-q; }
+                sum+=x[k]*(((q) as f32)*lut[power]);
+            }
+        } else {
+            for g in 0..32usize {
+                let id: usize = row*32+g;
+                let scale: f32 = readf(a,8200+id*4);
+                let mut v: f32 = 0.0f32;
+                if mode==8 {
+                    for k in 0..64usize { v+=x[g*64+k]*((((a[off+id*64+k]) as i8)) as f32); }
+                } else {
+                    for k in 0..32usize {
+                        let both: i32 = ((a[off+id*32+k]) as i32);
+                        let low: i32 = ((both&15)^8)-8;
+                        let high: i32 = ((both>>4)^8)-8;
+                        v+=x[g*64+k*2]*((low) as f32);
+                        v+=x[g*64+k*2+1]*((high) as f32);
+                    }
+                }
+                sum+=v*scale;
+            }
+        }
+        out[row]=sum;
+    }
+    eprintln!("{}",start.elapsed().as_nanos());
+    let mut bytes=Vec::new();for q in 0..used { bytes.extend_from_slice(&out[q].to_le_bytes()); }
+    io::stdout().write_all(&bytes).unwrap();
+}

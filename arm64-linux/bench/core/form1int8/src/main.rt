@@ -1,0 +1,35 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use std::io::{self, Read, Write};
+use std::time::Instant;
+
+// Internal input protocol for fixed, generated fixtures only.
+fn run_int8(a: &[u8],len: usize,width: usize) {
+    let n: usize = width;
+    let used: usize = 25600;
+    let mut out: Vec<i32> = vec![0; used];
+    let start=Instant::now();
+    for y in 0..160usize {
+        for x in 0..n {
+        let mut acc: i32 = 0;
+        for k in 0..n { acc += ((((a[y*n+k]) as i8)) as i32)*((((a[n*n+k*n+x]) as i8)) as i32); }
+        out[y*n+x]=acc;
+        }
+    }
+    eprintln!("{}",start.elapsed().as_nanos());
+
+    let mut bytes=Vec::new();
+        for q in 0..used { bytes.extend_from_slice(&out[q].to_le_bytes()); }
+        io::stdout().write_all(&bytes).unwrap();
+}
+fn main(){
+    let mut buf=Vec::new();
+    io::stdin().read_to_end(&mut buf).unwrap();
+    let width=u32::from_le_bytes([buf[4],buf[5],buf[6],buf[7]]) as usize;
+    let data=&buf[8..];
+    match buf[0] {
+        0 => { let a = data; run_int8(&a,a.len(),width); }
+        _ => panic!("bad selector"),
+    }
+}

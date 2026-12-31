@@ -1,0 +1,66 @@
+[
+  {
+    "key": "worker",
+    "app": "worker",
+    "program": "worker",
+    "title": "服务日志聚合",
+    "detail": "服务日志聚合 · 42,227 条 JSONL · 按服务汇总请求数、错误数、耗时与字节数",
+    "sha": "1e4778f164b59aa68364dcaa70d9f61c937a6fb2da2169ed788581f31e427ec5",
+    "size": 4194218,
+    "expected": "9a790b881c8a63125067e84bde86f54ba9b82c64c2406e1f40bcf390e36f810a",
+    "cmd": {
+      "gcc": [],
+      "clang": [],
+      "opt58": []
+    },
+    "legacy": true
+  },
+  {
+    "key": "resample",
+    "app": "resample",
+    "program": "resample",
+    "title": "WAV 音频重采样",
+    "detail": "WAV 音频重采样 · 10 秒合成 PCM · 48 kHz 双声道 → 16 kHz 单声道 · 九抽头低通",
+    "sha": "b0ed9ea8b55b0a2515aeb87ebf9fd5359ee79bd6fad5d4ec40c33811b6229dfc",
+    "size": 1920044,
+    "expected": "ac8b2bee599ed238614323eb0cebf7c4546553958f44de510870c72b17e15efd",
+    "cmd": {
+      "gcc": [],
+      "clang": [],
+      "opt58": []
+    },
+    "legacy": true
+  },
+  {
+    "key": "thumb",
+    "app": "thumb",
+    "program": "thumb",
+    "title": "图像缩略图",
+    "detail": "图像缩略图 · 1080p PPM → 540p PGM · RGB 转灰度与 2 × 2 区域平均",
+    "sha": "d31d7f5c06ce38a90b99edc5559ae316bf760cb7ce9e437116bd9410672bb0b5",
+    "size": 6220817,
+    "expected": "13f09f626a3a0f610a37aa4e2091efaa95a2e454d20b998291dbe8a0d632f46c",
+    "cmd": {
+      "gcc": [],
+      "clang": [],
+      "opt58": []
+    },
+    "legacy": true
+  },
+  {
+    "key": "digits",
+    "app": "digits",
+    "program": "digits",
+    "title": "手写数字识别",
+    "detail": "手写数字识别 · UCI Digits · 64 → 128 → 10 · INT8 权重与 ReLU · 397 例，正确 386 例",
+    "sha": "465ace787a14913ae08fd921d2882642707a86786bfe3465142081c1366fa042",
+    "size": 34880,
+    "expected": "df06646b33aa2646493c6f49c8202cc0325f67ff5bf575b8fa725dddda2244e3",
+    "cmd": {
+      "gcc": [],
+      "clang": [],
+      "opt58": []
+    },
+    "legacy": true
+  }
+]

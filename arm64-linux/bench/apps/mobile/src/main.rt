@@ -1,0 +1,74 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use std::io::{self, Read, Write};
+use std::time::Instant;
+
+// Benchmark harness for the fixed, trusted inputs in stage/data only.
+
+fn main(){
+    let mut buf=Vec::new();
+    io::stdin().read_to_end(&mut buf).unwrap();
+    let size=buf.len();
+    assert!(size>0 && size<33554432);
+    let len=size/4;let mut a=Vec::new();for z in 0..len { let i=z*4; a.push(f32::from_le_bytes([buf[i],buf[i+1],buf[i+2],buf[i+3]])); }
+    let start=Instant::now();
+
+    let count: usize = ((a[0]) as usize);
+    let used: usize = count*10;
+    let mut out: Vec<f32> = vec![0.0; used];
+    let mut x: Vec<f32> = vec![0.0; 65536];
+    let mut y: Vec<f32> = vec![0.0; 65536];
+    for b in 0..count {
+        for j in 0..1024usize { x[j]=a[len-count*1024+b*1024+j]; }
+        let mut p: usize = 1; let mut width: usize = 32; let mut ci: usize = 1;
+        for layer in 0..27usize {
+            let co: usize = ((a[p]) as usize); let k: usize = ((a[p+1]) as usize); let st: usize = ((a[p+2]) as usize);
+            p+=3;
+            let wo: usize = width/st;
+            for h in 0..wo {
+                for w in 0..wo {
+                    for c in 0..co {
+                        let mut v: f32 = a[p+c];
+                        if k==1 {
+                            for r in 0..ci { v+=x[(h*width+w)*ci+r]*a[p+co+c*ci+r]; }
+                        } else {
+                            let mut channel: usize = c;
+                            if ci==1 { channel=0; }
+                            for dy in 0..3usize {
+                                let yy: usize = h*st+dy;
+                                if yy>0 && yy<=width {
+                                    for dx in 0..3usize {
+                                        let xx: usize = w*st+dx;
+                                        if xx>0 && xx<=width {
+                                            v+=x[((yy-1)*width+xx-1)*ci+channel]*a[p+co+c*9+dy*3+dx];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if v<0.0f32 { v=0.0f32; }
+                        if v>6.0f32 { v=6.0f32; }
+                        y[(h*wo+w)*co+c]=v;
+                    }
+                }
+            }
+            if k==1 { p+=co+ci*co; } else { p+=co*10; }
+            for m in 0..wo*wo*co { x[m]=y[m]; }
+            width=wo; ci=co;
+        }
+        for c in 0..ci {
+            let mut v: f32 = 0.0f32;
+            for i in 0..width*width { v+=x[i*ci+c]; }
+            y[c]=v/((width*width) as f32);
+        }
+        for j in 0..10usize {
+            let mut v: f32 = a[p+j];
+            for i in 0..ci { v+=y[i]*a[p+10+j*ci+i]; }
+            out[b*10+j]=v;
+        }
+    }
+    eprintln!("{}",start.elapsed().as_nanos());
+    let mut bytes=Vec::new();for q in 0..used { bytes.extend_from_slice(&out[q].to_le_bytes()); }
+    io::stdout().write_all(&bytes).unwrap();
+}

@@ -1,0 +1,112 @@
+{
+  "json": {
+    "group": 2,
+    "label": "JSON 解析",
+    "detail": "4 万条固定结构 JSONL，含转义",
+    "amount": 1.5144081115722656,
+    "unit": "MiB/s",
+    "sha": "f8cecc75d7dbef5ada8f7ac41c5b68575a456d1281fdf6c4b6d8a9885946061c",
+    "reference": "3dd6c079a446a49067a923644c910bb1fafd084aec92ca3590914d11088f82b3",
+    "size": 480000
+  },
+  "fp32": {
+    "group": 3,
+    "label": "FP32 矩阵乘法",
+    "detail": "160 × 160 · FP32 累加",
+    "amount": 0.008192,
+    "unit": "GFLOP/s",
+    "sha": "baeedc479fadb345ca5b7b0973ca1658fbda74e3f31022505cad4153506cc4b6",
+    "reference": "4d7bbc8eb160ca3aaf1d35485147c1ee2da8dc2dba909d76a88d940d097086e6",
+    "size": 102400
+  },
+  "int8": {
+    "group": 4,
+    "label": "INT8 矩阵乘法",
+    "detail": "160 × 160 · INT32 累加",
+    "amount": 0.008192,
+    "unit": "GOP/s",
+    "sha": "e31429f827cbecc22d22a70365a348d1c3284645936809ba0ce7702bf0e5321d",
+    "reference": "731079a3dbd4fde6b5c7d0f248fa6ab8c8ba63c130b2dee6e9cafcb9343151ba",
+    "size": 102400
+  },
+  "gray": {
+    "group": 5,
+    "label": "RGB 转灰度",
+    "detail": "1920 × 1080 · RGB888",
+    "amount": 2.0736,
+    "unit": "MPix/s",
+    "sha": "bde39ee96b33639d802bee922ddc012d72261c831336c1bcc77e805a97bae1b9",
+    "reference": "b694efb966de2fe59188a776af80b6330517e8f83fd377950f02c135348d9621",
+    "size": 2073600
+  },
+  "resize": {
+    "group": 6,
+    "label": "双线性缩放",
+    "detail": "灰度 1280 × 720 → 800 × 450 · Q8",
+    "amount": 0.36,
+    "unit": "MPix/s",
+    "sha": "c2aadca09f9b9ebe3cb400b2439167117bc1d8705a2789296abbcaa0efa9617d",
+    "reference": "d9b272cbda0dcfa81636be8f17f4b411d85ace5a0e83bfb037fb06ad3ef78f50",
+    "size": 360000
+  },
+  "copy": {
+    "group": 7,
+    "label": "内存复制",
+    "detail": "4 MiB · 整块复制",
+    "amount": 4,
+    "unit": "MiB/s",
+    "sha": "29fee92bd5c823ecf723fdfb6d15f0680e3bbb65f89b067861565c937a056100",
+    "reference": "317dc37f480e8f6293bad6c75a2059f9e29465b5eb23c816503c4f2e3836f63d",
+    "size": 4194304
+  },
+  "compare": {
+    "group": 7,
+    "label": "内存比较",
+    "detail": "4 MiB · 全量差异字节计数",
+    "amount": 4,
+    "unit": "MiB/s",
+    "sha": "a46564380636126d34db613d8b42e5632ea116f20a22e53401ef6daa5d6e3a45",
+    "reference": "9358d5ca21a01408defdc862c48431e3ffb886b0b2e97d9b22bafb1c511d77a9",
+    "size": 8
+  },
+  "sort": {
+    "group": 8,
+    "label": "快速排序",
+    "detail": "131072 个有符号整数，含重复值",
+    "amount": 0.131072,
+    "unit": "M 元素/s",
+    "sha": "571065ccd13582732159eb131069a83c0a6006a6e757888db1c0960dfdeb3831",
+    "reference": "24d7c3d133601be4db1a58e7a8d87bcd221824864154dd29d76b2af191a14a13",
+    "size": 524288
+  },
+  "grep": {
+    "group": 9,
+    "label": "正文搜索",
+    "detail": "10 万行 · 固定串 ERROR，输出行号",
+    "amount": 3.1658782958984375,
+    "unit": "MiB/s",
+    "sha": "5e69d26ce7df24fe11fb3f0739e03869182ca28f25d85c10725139b168d90a0a",
+    "reference": "d577d9cac8cf213816cd026ace3e028ed0989ae304909d69dc48939c728caf28",
+    "size": 17392
+  },
+  "fft": {
+    "group": 10,
+    "label": "FFT",
+    "detail": "65536 点 · 复数 FP32 正向变换",
+    "amount": 0.065536,
+    "unit": "M 点/s",
+    "sha": "577c95882f663281172bc3dca710f37991af8c5137192e91825b0a87a266bc5e",
+    "reference": "49995ed60a57387be5d18c07613a383fdcfb064620c0d0b70eede492171edd4a",
+    "size": 524288
+  },
+  "conv": {
+    "group": 11,
+    "label": "二维卷积",
+    "detail": "640 × 480 · 3 × 3 对称核，valid",
+    "amount": 0.304964,
+    "unit": "MPix/s",
+    "sha": "4005fb950a503831703dfab291f44f2756d05a9752aededaa8643d372c847842",
+    "reference": "6c9bcaa39afec254e23fb7ae9cf8de9c1d7fd59ba35450bf37fd7c666269c740",
+    "size": 1219856
+  }
+}

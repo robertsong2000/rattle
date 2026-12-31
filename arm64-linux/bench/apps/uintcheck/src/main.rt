@@ -1,0 +1,22 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+use std::io::{self,Read,Write};
+fn main(){
+    let mut b=Vec::new();
+    io::stdin().read_to_end(&mut b).unwrap();
+    let mut out=vec![0u32;b.len()/16];
+    for i in 0..out.len(){
+        let k=i*16;
+        let x=u32::from_le_bytes([b[k],b[k+1],b[k+2],b[k+3]]);
+        let y=u32::from_le_bytes([b[k+4],b[k+5],b[k+6],b[k+7]]);
+        let z=u32::from_le_bytes([b[k+8],b[k+9],b[k+10],b[k+11]]);
+        let r=(b[k+12] as u32)*13;
+        let g=(b[k+13] as u32)*257;
+        let h=(b[k+14] as u32)*65537;
+        let v=x*y;
+        let a=v+z;
+        let c=a+128;
+        out[i]=c+r+g+h;
+    }
+    for x in out{io::stdout().write_all(&x.to_le_bytes()).unwrap();}
+}

@@ -1,0 +1,76 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use std::io::{self, Read, Write};
+use std::time::Instant;
+
+// Internal input protocol for fixed, generated fixtures only.
+fn run_gauss(a: &[u8],len: usize,width: usize) {
+    let n: usize = 638;
+    let used: usize = 304964;
+    let mut out: Vec<u8> = vec![0; used];
+    let start=Instant::now();
+    for y in 0..478usize {
+        let mut b0: usize = 0;
+        while b0+4<=n {
+        { let x: usize = b0+0;
+            let p: usize = y*(n+2)+x;
+            let v: u32 = ((a[p]) as u32)+2*((a[p+1]) as u32)+((a[p+2]) as u32);
+            let b: usize = p+n+2;
+            let w: u32 = ((a[b]) as u32)+2*((a[b+1]) as u32)+((a[b+2]) as u32);
+            let c: usize = b+n+2;
+            let z: u32 = ((a[c]) as u32)+2*((a[c+1]) as u32)+((a[c+2]) as u32);
+            out[y*n+x]=(((v+2*w+z+8)>>4) as u8);
+        }
+        { let x: usize = b0+1;
+            let p: usize = y*(n+2)+x;
+            let v: u32 = ((a[p]) as u32)+2*((a[p+1]) as u32)+((a[p+2]) as u32);
+            let b: usize = p+n+2;
+            let w: u32 = ((a[b]) as u32)+2*((a[b+1]) as u32)+((a[b+2]) as u32);
+            let c: usize = b+n+2;
+            let z: u32 = ((a[c]) as u32)+2*((a[c+1]) as u32)+((a[c+2]) as u32);
+            out[y*n+x]=(((v+2*w+z+8)>>4) as u8);
+        }
+        { let x: usize = b0+2;
+            let p: usize = y*(n+2)+x;
+            let v: u32 = ((a[p]) as u32)+2*((a[p+1]) as u32)+((a[p+2]) as u32);
+            let b: usize = p+n+2;
+            let w: u32 = ((a[b]) as u32)+2*((a[b+1]) as u32)+((a[b+2]) as u32);
+            let c: usize = b+n+2;
+            let z: u32 = ((a[c]) as u32)+2*((a[c+1]) as u32)+((a[c+2]) as u32);
+            out[y*n+x]=(((v+2*w+z+8)>>4) as u8);
+        }
+        { let x: usize = b0+3;
+            let p: usize = y*(n+2)+x;
+            let v: u32 = ((a[p]) as u32)+2*((a[p+1]) as u32)+((a[p+2]) as u32);
+            let b: usize = p+n+2;
+            let w: u32 = ((a[b]) as u32)+2*((a[b+1]) as u32)+((a[b+2]) as u32);
+            let c: usize = b+n+2;
+            let z: u32 = ((a[c]) as u32)+2*((a[c+1]) as u32)+((a[c+2]) as u32);
+            out[y*n+x]=(((v+2*w+z+8)>>4) as u8);
+        }
+        b0+=4; }
+        for x in b0..n {
+        let p: usize = y*(n+2)+x;
+        let v: u32 = ((a[p]) as u32)+2*((a[p+1]) as u32)+((a[p+2]) as u32);
+        let b: usize = p+n+2;
+        let w: u32 = ((a[b]) as u32)+2*((a[b+1]) as u32)+((a[b+2]) as u32);
+        let c: usize = b+n+2;
+        let z: u32 = ((a[c]) as u32)+2*((a[c+1]) as u32)+((a[c+2]) as u32);
+        out[y*n+x]=(((v+2*w+z+8)>>4) as u8);
+        }
+    }
+    eprintln!("{}",start.elapsed().as_nanos());
+
+    io::stdout().write_all(&out[..used]).unwrap();
+}
+fn main(){
+    let mut buf=Vec::new();
+    io::stdin().read_to_end(&mut buf).unwrap();
+    let width=u32::from_le_bytes([buf[4],buf[5],buf[6],buf[7]]) as usize;
+    let data=&buf[8..];
+    match buf[0] {
+        0 => { let a = data; run_gauss(&a,a.len(),width); }
+        _ => panic!("bad selector"),
+    }
+}

@@ -1,0 +1,16 @@
+{
+  "machine": "aarch64",
+  "kernel": "5.15.148-tegra",
+  "model": "NVIDIA Jetson AGX Orin Developer Kit",
+  "cpu": 5,
+  "governor": "schedutil",
+  "maxkhz": "2201600",
+  "seed": 24091,
+  "start": "2026-12-31T16:31:59+08:00",
+  "manifest": "9b056a025d60519609408f7b64df3c83173085729cfeaefd6aa1ee61027bc3bc",
+  "idle_busy_pct": [
+    0.0,
+    0.36
+  ],
+  "end": "2026-12-31T16:32:16+08:00"
+}

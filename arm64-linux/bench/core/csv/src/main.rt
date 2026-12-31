@@ -1,0 +1,33 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use std::io::{self, Read, Write};
+use std::time::Instant;
+
+// Internal input protocol for fixed, generated fixtures only.
+fn run_csv(a: &[u8],len: usize,width: usize) {
+    let mut out: Vec<i32> = vec![0; 32768];
+    let used: usize = 32768;
+
+    let start=Instant::now();
+    let mut p: usize = 0; let mut v: i32 = 0;
+    for i in 0..len {
+        if a[i]>=48 { v=10*v+((a[i]) as i32)-48; }
+        else { out[p]+=v; v=0; if a[i]==10 { p+=1; } }
+    }
+    eprintln!("{}",start.elapsed().as_nanos());
+
+    let mut bytes=Vec::new();
+        for q in 0..used { bytes.extend_from_slice(&out[q].to_le_bytes()); }
+        io::stdout().write_all(&bytes).unwrap();
+}
+fn main(){
+    let mut buf=Vec::new();
+    io::stdin().read_to_end(&mut buf).unwrap();
+    let width=u32::from_le_bytes([buf[4],buf[5],buf[6],buf[7]]) as usize;
+    let data=&buf[8..];
+    match buf[0] {
+        0 => { let a = data; run_csv(&a,a.len(),width); }
+        _ => panic!("bad selector"),
+    }
+}

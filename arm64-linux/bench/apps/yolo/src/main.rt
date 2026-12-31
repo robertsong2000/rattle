@@ -1,0 +1,103 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use std::io::{self, Read, Write};
+use std::time::Instant;
+
+// Benchmark harness for the fixed, trusted inputs in stage/data only.
+fn readf(a:&[u8],i:usize)->f32 { f32::from_le_bytes([a[i],a[i+1],a[i+2],a[i+3]]) }
+fn main(){
+    let mut buf=Vec::new();
+    io::stdin().read_to_end(&mut buf).unwrap();
+    let size=buf.len();
+    assert!(size>0 && size<33554432);
+    let a=&buf[..];let len=size;
+    let start=Instant::now();
+
+    let w: usize = ((a[0]) as usize)+256*((a[1]) as usize);
+    let h: usize = ((a[4]) as usize)+256*((a[5]) as usize);
+    let fw: usize = ((a[8]) as usize)+256*((a[9]) as usize);
+    let fh: usize = ((a[12]) as usize)+256*((a[13]) as usize);
+    let ox: usize = (640-fw)/2; let oy: usize = (640-fh)/2;
+    let mut out: Vec<f32> = vec![0.0; 1279200];
+    let mut used: usize = 1228800;
+    for i in 0..used { out[i]=114.0f32/255.0f32; }
+    for i in 0..fh {
+        let v: usize = i*h*256/fh;
+        let y: usize = v/256; let dy: i32 = ((v%256) as i32);
+        let mut y1: usize = y+1; if y1>=h { y1=h-1; }
+        for j in 0..fw {
+            let u: usize = j*w*256/fw;
+            let x: usize = u/256; let dx: i32 = ((u%256) as i32);
+            let mut x1: usize = x+1; if x1>=w { x1=w-1; }
+            for ch in 0..3usize {
+                let b: usize = 16+ch;
+                let top: i32 = ((a[b+(y*w+x)*3]) as i32)*(256-dx)+((a[b+(y*w+x1)*3]) as i32)*dx;
+                let bot: i32 = ((a[b+(y1*w+x)*3]) as i32)*(256-dx)+((a[b+(y1*w+x1)*3]) as i32)*dx;
+                let pixel: i32 = (top*(256-dy)+bot*dy+32768)/65536;
+                out[ch*409600+(i+oy)*640+j+ox]=((pixel) as f32)/255.0f32;
+            }
+        }
+    }
+    let offset: usize = 16+3*w*h;
+    let mut cand: Vec<f32> = vec![0.0; 50400];
+    let mut order: Vec<usize> = vec![0; 8400];
+    let mut count: usize = 0;
+    for i in 0..8400usize {
+        let mut hi: f32 = 0.0f32; let mut cls: usize = 0;
+        for j in 0..80usize {
+            let q: f32 = readf(a,offset+4*((4+j)*8400+i));
+            if q>hi { hi=q; cls=j; }
+        }
+        if hi>=0.25f32 {
+            let p: usize = offset+4*i; let k: usize = count*6;
+            let x: f32 = readf(a,p); let y: f32 = readf(a,p+33600);
+            let hx: f32 = readf(a,p+67200)*0.5f32; let hy: f32 = readf(a,p+100800)*0.5f32;
+            cand[k]=x-hx; cand[k+1]=y-hy; cand[k+2]=x+hx; cand[k+3]=y+hy;
+            cand[k+4]=((cls) as f32); cand[k+5]=hi;
+            let mut pos: usize = count;
+            while pos>0 && cand[order[pos-1]+5]<hi { order[pos]=order[pos-1]; pos-=1; }
+            order[pos]=k; count+=1;
+        }
+    }
+    for j in 0..count {
+        let k: usize = order[j];
+        let mut p: usize = 1228800; let mut accept: usize = 1;
+        while p<used && accept==1 {
+            if cand[k+4]==out[p+4] {
+                let mut l: f32 = cand[k]; let mut t: f32 = cand[k+1];
+                let mut r: f32 = cand[k+2]; let mut b: f32 = cand[k+3];
+                if out[p]>l { l=out[p]; }
+                if out[p+1]>t { t=out[p+1]; }
+                if out[p+2]<r { r=out[p+2]; }
+                if out[p+3]<b { b=out[p+3]; }
+                if r>l && b>t {
+                    let inter: f32 = (r-l)*(b-t);
+                    let area: f32 = (cand[k+2]-cand[k])*(cand[k+3]-cand[k+1])+(out[p+2]-out[p])*(out[p+3]-out[p+1]);
+                    if inter*3.0f32>area { accept=0; }
+                }
+            }
+            p+=6;
+        }
+        if accept==1 {
+            for c in 0..6usize { out[used+c]=cand[k+c]; }
+            used+=6;
+        }
+    }
+    let mut idx: usize = 1228800;
+    while idx<used {
+        for j in 0..2usize {
+            let z: usize = idx+2*j;
+            let mut x: f32 = (out[z]-((ox) as f32))*((w) as f32)/((fw) as f32);
+            let mut y: f32 = (out[z+1]-((oy) as f32))*((h) as f32)/((fh) as f32);
+            if x<0.0f32 { x=0.0f32; } if x>((w) as f32) { x=((w) as f32); }
+            if y<0.0f32 { y=0.0f32; } if y>((h) as f32) { y=((h) as f32); }
+            out[z]=x;out[z+1]=y;
+        }
+        idx+=6;
+    }
+
+    eprintln!("{}",start.elapsed().as_nanos());
+    let mut bytes=Vec::new();for q in 0..used { bytes.extend_from_slice(&out[q].to_le_bytes()); }
+    io::stdout().write_all(&bytes).unwrap();
+}

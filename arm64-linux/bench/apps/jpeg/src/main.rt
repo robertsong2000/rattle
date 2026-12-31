@@ -1,0 +1,187 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use std::io::{self, Read, Write};
+use std::time::Instant;
+
+// Benchmark harness for the fixed, trusted inputs in stage/data only.
+
+fn main(){
+    let mut buf=Vec::new();
+    io::stdin().read_to_end(&mut buf).unwrap();
+    let size=buf.len();
+    assert!(size>0 && size<33554432);
+    let a=&buf[..];let len=size;
+    let start=Instant::now();
+
+    let mut tree: Vec<usize> = vec![0; 131072];
+    let mut qt: Vec<i64> = vec![0; 64];
+    let mut zig: Vec<usize> = vec![0; 64];
+    let mut basis: Vec<i64> = vec![0; 64];
+    zig[0]=0; basis[0]=5793;
+    zig[1]=1; basis[1]=8035;
+    zig[2]=8; basis[2]=7568;
+    zig[3]=16; basis[3]=6811;
+    zig[4]=9; basis[4]=5793;
+    zig[5]=2; basis[5]=4551;
+    zig[6]=3; basis[6]=3135;
+    zig[7]=10; basis[7]=1598;
+    zig[8]=17; basis[8]=5793;
+    zig[9]=24; basis[9]=6811;
+    zig[10]=32; basis[10]=3135;
+    zig[11]=25; basis[11]=-1598;
+    zig[12]=18; basis[12]=-5793;
+    zig[13]=11; basis[13]=-8035;
+    zig[14]=4; basis[14]=-7568;
+    zig[15]=5; basis[15]=-4551;
+    zig[16]=12; basis[16]=5793;
+    zig[17]=19; basis[17]=4551;
+    zig[18]=26; basis[18]=-3135;
+    zig[19]=33; basis[19]=-8035;
+    zig[20]=40; basis[20]=-5793;
+    zig[21]=48; basis[21]=1598;
+    zig[22]=41; basis[22]=7568;
+    zig[23]=34; basis[23]=6811;
+    zig[24]=27; basis[24]=5793;
+    zig[25]=20; basis[25]=1598;
+    zig[26]=13; basis[26]=-7568;
+    zig[27]=6; basis[27]=-4551;
+    zig[28]=7; basis[28]=5793;
+    zig[29]=14; basis[29]=6811;
+    zig[30]=21; basis[30]=-3135;
+    zig[31]=28; basis[31]=-8035;
+    zig[32]=35; basis[32]=5793;
+    zig[33]=42; basis[33]=-1598;
+    zig[34]=49; basis[34]=-7568;
+    zig[35]=56; basis[35]=4551;
+    zig[36]=57; basis[36]=5793;
+    zig[37]=50; basis[37]=-6811;
+    zig[38]=43; basis[38]=-3135;
+    zig[39]=36; basis[39]=8035;
+    zig[40]=29; basis[40]=5793;
+    zig[41]=22; basis[41]=-4551;
+    zig[42]=15; basis[42]=-3135;
+    zig[43]=23; basis[43]=8035;
+    zig[44]=30; basis[44]=-5793;
+    zig[45]=37; basis[45]=-1598;
+    zig[46]=44; basis[46]=7568;
+    zig[47]=51; basis[47]=-6811;
+    zig[48]=58; basis[48]=5793;
+    zig[49]=59; basis[49]=-6811;
+    zig[50]=52; basis[50]=3135;
+    zig[51]=45; basis[51]=1598;
+    zig[52]=38; basis[52]=-5793;
+    zig[53]=31; basis[53]=8035;
+    zig[54]=39; basis[54]=-7568;
+    zig[55]=46; basis[55]=4551;
+    zig[56]=53; basis[56]=5793;
+    zig[57]=60; basis[57]=-8035;
+    zig[58]=61; basis[58]=7568;
+    zig[59]=54; basis[59]=-6811;
+    zig[60]=47; basis[60]=5793;
+    zig[61]=55; basis[61]=-4551;
+    zig[62]=62; basis[62]=3135;
+    zig[63]=63; basis[63]=-1598;
+
+    let mut p: usize = 2;
+    let mut w: usize = 0;
+    let mut h: usize = 0;
+    assert!(a[0]==255 && a[1]==216);
+    while p<len {
+        assert!(a[p]==255);
+        let mark: u8 = a[p+1]; p+=2;
+        let stop: usize = p+((a[p]) as usize)*256+((a[p+1]) as usize); p+=2;
+        if mark==192 {
+            assert!(a[p]==8 && a[p+5]==1);
+            h=((a[p+1]) as usize)*256+((a[p+2]) as usize); w=((a[p+3]) as usize)*256+((a[p+4]) as usize);
+        }
+        if mark==219 {
+            assert!(a[p]==0);
+            for i in 0..64 { qt[i]=((a[p+1+i]) as i64); }
+        }
+        if mark==196 {
+            while p<stop {
+                let base: usize = ((a[p]) as usize)*4096;
+                let cnt: usize = p; p+=17;
+                let mut code: usize = 0;
+                for l in 1..17 {
+                    code*=2;
+                    let span: usize = 1usize<<(16-l);
+                    for j in 0..((a[cnt+l]) as usize) {
+                        let startidx: usize = base+code*span;
+                        for i in 0..span { tree[startidx+i]=l*256+((a[p]) as usize); }
+                        p+=1; code+=1;
+                    }
+                }
+            }
+        }
+        p=stop;
+        if mark==218 { break; }
+    }
+    assert!(w>0 && h>0 && w%8==0 && h%8==0);
+    let mut data: Vec<u8> = vec![0; len+8];
+    let mut pos: usize = 0;
+    while p<len {
+        let c: u8 = a[p]; p+=1;
+        if c==255 {
+            if a[p]==217 { break; }
+            assert!(a[p]==0); p+=1;
+        }
+        data[pos]=c; pos+=1;
+    }
+    let used: usize = w*h;
+    let mut out: Vec<u8> = vec![0; used];
+    let mut blk: Vec<i64> = vec![0; 64];
+    let mut buf2: Vec<i64> = vec![0; 64];
+    let mut bit: usize = 0;
+    let mut prev: i64 = 0;
+    for by in 0..h/8 {
+        for bx in 0..w/8 {
+            for j in 0..64 { blk[j]=0; }
+            let mut z: usize = 0;
+            while z<64 {
+                let at: usize = bit/8;
+                let win: usize = ((data[at]) as usize)*65536+((data[at+1]) as usize)*256+((data[at+2]) as usize);
+                let mut idx: usize = (win>>(8-bit%8))&65535;
+                if z>0 { idx+=65536; }
+                let entry: usize = tree[idx];
+                assert!(entry>0); bit+=entry/256;
+                let sym: usize = entry%256;
+                if z>0 && sym==0 { break; }
+                let bits: usize = sym%16;
+                let mut v: i64 = 0;
+                if bits>0 {
+                    let q: usize = bit/8;
+                    let t: usize = ((data[q]) as usize)*65536+((data[q+1]) as usize)*256+((data[q+2]) as usize);
+                    let span: usize = 1usize<<bits;
+                    let val: usize = (t>>(24-bit%8-bits))&(span-1);
+                    v=((val) as i64);
+                    if val<span/2 { v=v+1-((span) as i64); }
+                    bit+=bits;
+                }
+                if z==0 { prev+=v; v=prev; }
+                z+=sym/16; blk[zig[z]]=v*qt[z]; z+=1;
+            }
+            for y in 0..8 {
+                for x in 0..8 {
+                    let mut acc: i64 = 0;
+                    for j in 0..8 { acc+=blk[y*8+j]*basis[x*8+j]; }
+                    buf2[y*8+x]=acc;
+                }
+            }
+            for y in 0..8 {
+                for x in 0..8 {
+                    let mut acc: i64 = 0;
+                    for j in 0..8 { acc+=buf2[j*8+x]*basis[y*8+j]; }
+                    let mut pix: i64 = ((acc+134217728)>>28)+128;
+                    if pix<0 { pix=0; }
+                    if pix>255 { pix=255; }
+                    out[(by*8+y)*w+bx*8+x]=((pix) as u8);
+                }
+            }
+        }
+    }
+
+    eprintln!("{}",start.elapsed().as_nanos());
+    io::stdout().write_all(&out[..used]).unwrap();
+}

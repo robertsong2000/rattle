@@ -1,0 +1,35 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use std::io::{self, Read, Write};
+use std::time::Instant;
+
+// Internal input protocol for fixed, generated fixtures only.
+fn run_linked(a: &[i32],len: usize,width: usize) {
+    let mut out: Vec<i32> = vec![0; 131072];
+    let used: usize = 131072;
+
+    let start=Instant::now();
+    let mut j: usize = ((a[0]) as usize);
+    for i in 0..131072usize { out[i]=((j) as i32); j=((a[1+j]) as usize); }
+    eprintln!("{}",start.elapsed().as_nanos());
+
+    let mut bytes=Vec::new();
+        for q in 0..used { bytes.extend_from_slice(&out[q].to_le_bytes()); }
+        io::stdout().write_all(&bytes).unwrap();
+}
+fn main(){
+    let mut buf=Vec::new();
+    io::stdin().read_to_end(&mut buf).unwrap();
+    let width=u32::from_le_bytes([buf[4],buf[5],buf[6],buf[7]]) as usize;
+    let data=&buf[8..];
+    match buf[0] {
+        0 => { let mut a = Vec::new();
+            let mut i=0usize;
+            while i<data.len() {
+                a.push(i32::from_le_bytes([data[i+0],data[i+1],data[i+2],data[i+3]]));
+                i+=4;
+            } run_linked(&a,a.len(),width); }
+        _ => panic!("bad selector"),
+    }
+}

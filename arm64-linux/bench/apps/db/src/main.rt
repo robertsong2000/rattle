@@ -1,0 +1,71 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use std::io::{self, Read, Write};
+use std::time::Instant;
+
+// Benchmark harness for the fixed, trusted inputs in stage/data only.
+
+fn main(){
+    let mut buf=Vec::new();
+    io::stdin().read_to_end(&mut buf).unwrap();
+    let size=buf.len();
+    assert!(size>0 && size<33554432);
+    let a=&buf[..];let len=size;
+    let start=Instant::now();
+
+    assert!(a[0]==83 && a[15]==0);
+    let ps: usize = ((a[16]) as usize)*256+((a[17]) as usize);
+    let pages: usize = len/ps;
+    let mut stack: Vec<usize> = vec![0; pages];
+    let mut sp: usize = 1;
+    stack[0]=1;
+    let mut out: Vec<i32> = vec![0; 256];
+    let used: usize = 256;
+    while sp>0 {
+        sp-=1; let page: usize = stack[sp]*ps;
+        let count: usize = ((a[page+3]) as usize)*256+((a[page+4]) as usize);
+        if a[page]==5 {
+            for j in 0..count+1 {
+                let mut r: usize = page+8;
+                if j<count {
+                    let q: usize = page+12+2*j;
+                    r=page+((a[q]) as usize)*256+((a[q+1]) as usize);
+                }
+                stack[sp]=((a[r]) as usize)*16777216+((a[r+1]) as usize)*65536+((a[r+2]) as usize)*256+((a[r+3]) as usize)-1;
+                sp+=1;
+            }
+        } else {
+            assert!(a[page]==13);
+            for j in 0..count {
+                let idx: usize = page+8+j*2;
+                let mut r: usize = page+((a[idx]) as usize)*256+((a[idx+1]) as usize);
+                for field in 0..2usize {
+                    while a[r]>=128 { r+=1; }
+                    r+=1;
+                }
+                assert!(a[r]==4);
+                let hdr: usize = r+1;
+                r+=4;
+                let mut key: usize = 0;
+                let mut ms: i32 = 0;
+                for f in 0..3usize {
+                    let serial: usize = ((a[hdr+f]) as usize);
+                    let mut v: i32 = 0;
+                    if serial>=8 { v=((serial-8) as i32); }
+                    else {
+                        for z in 0..serial { v=v*256+((a[r]) as i32); r+=1; }
+                    }
+                    if f==0 { key=((v) as usize); }
+                    else if f==1 { ms=v; }
+                    else if v>=400 {
+                        out[2*key]+=1; out[2*key+1]+=ms;
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("{}",start.elapsed().as_nanos());
+    let mut bytes=Vec::new();for q in 0..used { bytes.extend_from_slice(&out[q].to_le_bytes()); }
+    io::stdout().write_all(&bytes).unwrap();
+}

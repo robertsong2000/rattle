@@ -1,0 +1,40 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use std::io::{self, Read, Write};
+use std::time::Instant;
+
+// Internal input protocol for fixed, generated fixtures only.
+fn run_lu(a: &[f64],len: usize,width: usize) {
+    let mut out: Vec<f64> = vec![0.0; 16384];
+    let used: usize = 16384;
+    for i in 0..len { out[i]=a[i]; }
+    let start=Instant::now();
+    for k in 0..128usize {
+        for i in k+1..128usize {
+            let scale: f64 = out[i*128+k]/out[k*128+k];
+            out[i*128+k]=scale;
+            for j in k+1..128usize { out[i*128+j]-=scale*out[k*128+j]; }
+        }
+    }
+    eprintln!("{}",start.elapsed().as_nanos());
+
+    let mut bytes=vec![0u8; used*8];
+        for q in 0..used { let word=out[q].to_bits(); for j in 0..8usize { bytes[q*8+j]=(word>>(8*j)) as u8; } }
+        io::stdout().write_all(&bytes).unwrap();
+}
+fn main(){
+    let mut buf=vec![0u8; 131080];
+    io::stdin().read_exact(&mut buf).unwrap();
+    let width=0usize;
+    let data=&buf[8..];
+    match buf[0] {
+        0 => { let mut a = vec![0.0f64; data.len()/8];
+            let mut i=0usize;
+            while i<data.len() {
+                a[i/8]=f64::from_le_bytes([data[i+0],data[i+1],data[i+2],data[i+3],data[i+4],data[i+5],data[i+6],data[i+7]]);
+                i+=8;
+            } run_lu(&a,a.len(),width); }
+        _ => panic!("bad selector"),
+    }
+}

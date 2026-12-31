@@ -1,0 +1,37 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+use std::io::{self, Read, Write};
+use std::time::Instant;
+
+// Internal input protocol for fixed, generated fixtures only.
+fn run_resize(a: &[u8],len: usize,width: usize) {
+    let n: usize = 800;
+    let used: usize = 360000;
+    let mut out: Vec<u8> = vec![0; used];
+    let start=Instant::now();
+    for y in 0..450usize {
+        for lane in 0..2usize { let mut x: usize = lane; while x<n {
+        let v: usize = y*720*256/450;
+        let u: usize = x*1280*256/n;
+        let dy: u32 = ((v&255) as u32); let dx: u32 = ((u&255) as u32);
+        let p: usize = (v>>8)*1280+(u>>8);
+        let top: u32 = (256-dx)*((a[p]) as u32)+dx*((a[p+1]) as u32);
+        let bot: u32 = (256-dx)*((a[p+1280]) as u32)+dx*((a[p+1281]) as u32);
+        out[y*n+x]=((((256-dy)*top+dy*bot+32768)>>16) as u8);
+        x+=2; } }
+    }
+    eprintln!("{}",start.elapsed().as_nanos());
+
+    io::stdout().write_all(&out[..used]).unwrap();
+}
+fn main(){
+    let mut buf=Vec::new();
+    io::stdin().read_to_end(&mut buf).unwrap();
+    let width=u32::from_le_bytes([buf[4],buf[5],buf[6],buf[7]]) as usize;
+    let data=&buf[8..];
+    match buf[0] {
+        0 => { let a = data; run_resize(&a,a.len(),width); }
+        _ => panic!("bad selector"),
+    }
+}
