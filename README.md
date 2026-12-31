@@ -1,6 +1,20 @@
-# Rattle
+# Rattle for ARM64 Linux
 
-Upstream is a research preview that is not maintained and does not take contributions. This fork takes them for the ARM64 port: see [CONTRIBUTING.md](CONTRIBUTING.md).
+An independently maintained Linux AArch64 branch of [xymoxy/rattle](https://github.com/xymoxy/rattle), based on [Anthropic Rattle](https://github.com/anthropics/rattle). This project is unaffiliated with both upstream maintainers. The branch name `arm64-native-opt7` is retained for existing checkouts. Its current compiler baselines are **native R78** and **LLVM MIR-9**.
+
+[Build and test](arm64-linux/README.md) · [中文指南](arm64-linux/README.zh-CN.md) · [Original inputs](arm64-linux/records/orin-mir9/summary.md) · [Public inputs](arm64-linux/records/orin-synthetic/summary.md) · [Contributing](CONTRIBUTING.md)
+
+| Component | Scope |
+|---|---|
+| [Native backend](rattle/compiler/backend/arm64/src) | Direct MIR lowering, ARM64 register reuse, FP traces and NEON kernels |
+| [LLVM backend](arm64-linux/llvm) | Structured MIR export, checked optimizations, LLVM 18 code generation and ELF linking |
+| [Benchmark suite](arm64-linux/bench) | GCC, Clang and both Rattle backends on Jetson AGX Orin, with offline QEMU checks |
+
+The Linux cross-builds use the experimental `--unproved` workflow. Neither ARM64 backend has an end-to-end machine-code proof. Run only trusted programs and generated test inputs. The original licenses and attribution remain in [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+## Upstream language and platform notes
+
+The following overview describes the inherited language and platform work. Linux benchmarks and maintenance instructions for this branch are linked above.
 
 > [!WARNING]
 > Rattle is not security audited, so it should not be used for deployment or verification of untrusted or malicious code.

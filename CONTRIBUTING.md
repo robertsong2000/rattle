@@ -1,4 +1,16 @@
-# Contributing
+# Contributing to Rattle for ARM64 Linux
+
+Target `arm64-native-opt7` for this independent fork. Keep native emission, LLVM lowering and benchmark changes in separate commits where practical. Preserve the Apache 2.0 license and upstream notices.
+
+1. Read [the repository instructions](AGENTS.md) and the [Linux build guide](arm64-linux/README.md). Use a clean output directory when switching compiler revisions.
+2. Run `make -C arm64-linux check`. For code generation changes, rebuild the relevant compiler, run the four-way differential suite and add a regression covering the changed path. A fast path also needs an exercised fallback.
+3. Include commands, compiler versions, CPU, run IDs, input profile and regressions in the change description. Keep reference algorithms, validation and timing boundaries consistent. Preserve overflow behavior and floating-point evaluation order.
+4. Keep hostnames, credentials, private input data, binary artifacts and build directories out of commits. Document any redistributable test data and its license.
+5. State which checks passed and which platforms remain untested. These Linux ARM64 builds do not provide a machine-code proof. For changes to the shared emitter, consider the inherited Apple Silicon and Android paths as well.
+
+## Inherited port guidance
+
+The following contribution and CI notes describe [the xymoxy port](https://github.com/xymoxy/rattle), including its macOS release flow. They apply when sending changes to that project.
 
 Anthropic's [`anthropics/rattle`](https://github.com/anthropics/rattle) is a research preview and does not take contributions. This fork does, for the ARM64 port: macOS on Apple Silicon, ARM64 Linux and Android. It is not affiliated with Anthropic.
 

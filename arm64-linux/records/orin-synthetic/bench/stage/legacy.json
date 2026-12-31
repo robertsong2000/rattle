@@ -1,0 +1,82 @@
+[
+  {
+    "key": "worker",
+    "app": "worker",
+    "program": "worker",
+    "title": "服务日志聚合",
+    "detail": "Generated input worker",
+    "sha": "d1b906cb1aa061360629f211f39c9e07a30d7644cc401965e90df3cc39a75cb9",
+    "size": 4194218,
+    "expected": "aa8d013cc8cc22185371cc788623c96bf47fe622597d4882ee73d22824fc6c72",
+    "cmd": {
+      "gcc": [],
+      "clang": [],
+      "opt58": []
+    },
+    "legacy": true,
+    "reference": "aa8d013cc8cc22185371cc788623c96bf47fe622597d4882ee73d22824fc6c72",
+    "out": 1024,
+    "check": "GCC differential",
+    "more": null
+  },
+  {
+    "key": "resample",
+    "app": "resample",
+    "program": "resample",
+    "title": "WAV 音频重采样",
+    "detail": "Generated input resample",
+    "sha": "b0ed9ea8b55b0a2515aeb87ebf9fd5359ee79bd6fad5d4ec40c33811b6229dfc",
+    "size": 1920044,
+    "expected": "ac8b2bee599ed238614323eb0cebf7c4546553958f44de510870c72b17e15efd",
+    "cmd": {
+      "gcc": [],
+      "clang": [],
+      "opt58": []
+    },
+    "legacy": true,
+    "reference": "ac8b2bee599ed238614323eb0cebf7c4546553958f44de510870c72b17e15efd",
+    "out": 320044,
+    "check": "GCC differential",
+    "more": null
+  },
+  {
+    "key": "thumb",
+    "app": "thumb",
+    "program": "thumb",
+    "title": "图像缩略图",
+    "detail": "Generated input thumb",
+    "sha": "867423ae10c8ae21d84558c0c6a65b50512d9f4bdb19fba5664d7f9b355a5200",
+    "size": 6220817,
+    "expected": "12ad05cb485d2c74bc2f5a9402adf80ee238be9dc1a111df21f442736ced9610",
+    "cmd": {
+      "gcc": [],
+      "clang": [],
+      "opt58": []
+    },
+    "legacy": true,
+    "reference": "12ad05cb485d2c74bc2f5a9402adf80ee238be9dc1a111df21f442736ced9610",
+    "out": 518415,
+    "check": "GCC differential",
+    "more": null
+  },
+  {
+    "key": "digits",
+    "app": "digits",
+    "program": "digits",
+    "title": "手写数字识别",
+    "detail": "Generated input digits",
+    "sha": "ed0029572c24de6f24b882b8daae045c19b51c86e6f81f41995056327f31df78",
+    "size": 34880,
+    "expected": "b9e9b31ea7ac1daa63c30c215654f9b83c044aa8ee97189c10bc4131b2760284",
+    "cmd": {
+      "gcc": [],
+      "clang": [],
+      "opt58": []
+    },
+    "legacy": true,
+    "reference": "b9e9b31ea7ac1daa63c30c215654f9b83c044aa8ee97189c10bc4131b2760284",
+    "out": 397,
+    "check": "GCC differential",
+    "more": null
+  }
+]

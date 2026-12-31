@@ -57,14 +57,24 @@ def report(ids):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--historical", action="store_true")
+    frozen = parser.add_mutually_exclusive_group()
+    frozen.add_argument("--historical", action="store_true")
+    frozen.add_argument(
+        "--synthetic",
+        action="store_true",
+        help="recalculate the published synthetic run",
+    )
     parser.add_argument("ids", nargs="*")
     opts = parser.parse_args()
-    if opts.historical:
+    if opts.historical or opts.synthetic:
         if opts.ids:
-            parser.error("historical mode uses the frozen pair of runs")
-        os.chdir(here.parent / "records/orin-mir9")
-        text, metrics = report(["24091", "24111"])
+            parser.error("record replay uses fixed run IDs")
+        os.chdir(
+            here.parent
+            / "records"
+            / ("orin-mir9" if opts.historical else "orin-synthetic")
+        )
+        text, metrics = report(["24091", "24111"] if opts.historical else ["78109"])
         assert text == Path("summary.md").read_text()
     else:
         if not opts.ids:
