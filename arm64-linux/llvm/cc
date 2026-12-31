@@ -1,0 +1,3 @@
+#!/bin/bash
+set -eu
+exec "${CLANG:-clang-18}" --target=aarch64-linux-gnu -march=armv8.2-a+fp16+dotprod -ffixed-x26 -ffixed-x27 -ffixed-x28 -fno-pic -fno-pie -ffreestanding -ffp-contract=off -mno-outline-atomics -fno-jump-tables -O3 -Qunused-arguments "$@"

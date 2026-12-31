@@ -1,0 +1,25 @@
+#!/bin/bash
+set -euo pipefail
+compiler=${COMPILER:-build/rattle}
+libs=core,os,access,global,alloc,heap,std
+crates=()
+below=
+for c in ${libs//,/ }; do
+    crates+=("$c=library/$c/src/lib.rt$below")
+    below="$below,$c"
+done
+for rel; do
+    name=${rel##*/}
+    dest=/out/$rel
+    mkdir -p "$dest"
+    if ! "$compiler" build --unproved -O3 --whole-program --no-fallback \
+        --target aarch64-linux --threads "${THREADS:-4}" --crate-name "$name" \
+        --output "$dest/compiled" --library-crates "$libs" "${crates[@]}" \
+        "$name=$INPUTS/$rel/src/main.rt,core,std" 2>"$dest/$OUTPUT.log"; then
+        grep -v '^@' "$dest/$OUTPUT.log" | tail -30 >&2 || true
+        exit 1
+    fi
+    chmod 755 "$dest/compiled"
+    mv "$dest/compiled" "$dest/$OUTPUT"
+    if [[ $OUTPUT == runtime ]]; then mv "$dest/runtime.log" "$dest/module.mir"; fi
+done

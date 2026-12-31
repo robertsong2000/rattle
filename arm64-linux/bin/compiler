@@ -1,0 +1,17 @@
+#!/bin/bash
+set -euo pipefail
+export PATH=/seed:$PATH
+source bootstrap/steps.sh
+stage=build/incremental
+mkdir -p "$stage"
+echo "Using $stage, $(nproc) CPUs"
+generate_sources
+for crate in $(crates compiler/cli/rattle); do echo "$crate" "$(root "$crate")" $(dependencies "$crate"); done | python3 /optbin/dag.py /seed/rattle "$stage"
+source_step /seed/rattle "$stage" compiler/antt shims
+step /seed/rattle "$stage" rattle imports "$stage"/*.object
+cmp "$stage/antt.shims" /seed/antt.shims
+cmp "$stage/rattle.imports" /seed/rattle.imports
+link /seed/rattle "$stage" rattle --image /seed/image
+install -m755 "$stage/rattle" build/rattle.tmp
+mv build/rattle.tmp build/rattle
+sha256sum build/rattle

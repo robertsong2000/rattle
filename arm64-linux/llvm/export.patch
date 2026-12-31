@@ -1,0 +1,47 @@
+--- a/emit.rt
++++ b/emit.rt
+@@ -4,6 +4,7 @@
+ //! Monomorphizing ARM64 MIR function code generator.
+
+ mod mir_opt;
++mod llvm;
+ mod fp_trace;
+ use crate::arm64::*;
+ use crate::buf::*;
+@@ -3224,6 +3225,9 @@
+         armv80_atomics,
+     };
+
++    if optimize && !is_opened && !relocatable && matches!(func.entry,Entry::Start){
++        ctx.llvm_dump(func,frame_total);
++    }
+     ctx.b.short_branches = short_branches;
+     ctx.b.relocatable = relocatable;
+     if is_opened {
+--- a/lib.rt
++++ b/lib.rt
+@@ -523,6 +523,7 @@
+     for unit in crates {
+         for f in unit.functions() {
+             funcs.insert(f.id().to_bits(), f.item());
++            decl_names.insert(f.id().to_bits(),f.name());
+         }
+         for d in unit.declarations() {
+             let decl = d.item().get();
+@@ -834,6 +835,7 @@
+                 ));
+             };
+             let func = pf.get();
++            if let Some(n)=decl_names.get(&callee.id.to_bits()){eprintln!("@name {} {}",key.id,n.as_str());}
+             let buf = emit::compile_function(
+                 &mut types,
+                 &func,
+@@ -1693,6 +1695,8 @@
+         }
+     }
+
++    for (k,addr) in &offsets{eprintln!("@sym {}_{}_{} {}",k.kind,k.id,k.extra,addr);}
++    for (k,b) in &code_items{if k.kind==KIND_FUNCTION{eprintln!("@len {} {}",k.id,b.byte_len());}}
+     // 7. Patch code fixups and emit `__text` bytes
+     let mut text_bytes: Vec<u8> = Vec::with_capacity(text_size as usize);
+     i = 0;

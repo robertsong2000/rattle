@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Export monomorphized structured MIR and concrete ABI layout to the
+//! LLVM instruction selector. Keep statement boundaries and exit depths.
+use super::*;
+impl<'a,'b> FnCtx<'a,'b> {
+    #[partial]
+    pub(super) fn llvm_dump(&mut self,func:&Function<'_>,frame:u64) {
+        let id=self.interner.intern_body(self.callee.clone());
+        eprintln!("@F {} {} {} {} {}",id,func.parameters.len(),self.result_size,self.result_is_word,frame);
+        for h in &self.homes{eprintln!("@H {} {} {:?}",h.size,h.is_word,self.scalar_ty_of(h.ty));}
+        if self.llvm_region(func.body.clone()).is_err(){eprintln!("@reject");}
+        eprintln!("@end");
+        self.b=CodeBuf::new();
+    }
+    #[partial]
+    fn llvm_place(&mut self,p:&Place<'_>)->Result<Concrete,String>{
+        let mut c=self.resolve_ty(p.ty)?;
+        eprintln!("@base {:?}",p.pointer);
+        for proj in p.projections.clone(){
+            match proj {
+                Projection::Field(v,i)=>{
+                    let _=self.types.layout(c);
+                    if let View::MaybeUninit(inner)=self.types.view(c){c=inner;}
+                    else{
+                        let (o,ty)=self.types.try_shape(c).and_then(|s|s.field(v,i as u64)).ok_or_else(||String::from("field"))?;
+                        eprintln!("@offset {}",o);c=ty;
+                    }
+                }
+                Projection::Element(x)|Projection::Further(x)=>{
+                    if matches!(proj,Projection::Element(_)){
+                        c=match self.types.view(c){View::Array(t,_)|View::Simd(t,_)=>t,_=>return Err(String::from("element"))};
+                    }
+                    let len=self.types.layout(c).map_err(|_|String::from("layout"))?.size();
+                    eprintln!("@index {} {:?}",len,x);
+                }
+                Projection::Unaligned=>{}
+            }
+        }
+        Ok(c)
+    }
+    #[partial]
+    fn llvm_variant(&mut self,d:Local,c:Concrete){
+        let _=self.types.layout(c);
+        if let Some(s)=self.types.try_shape(c){
+            let mut tags=Vec::new();
+            for i in 0..s.variant_count(){tags.push(s.tag_of_variant(i));}
+            eprintln!("@variant {} {} {} {} {:?}",d,s.tag().offset(),s.tag().size(),s.untagged().unwrap_or(0),tags);
+        }else{eprintln!("@lit {} 0",d);}
+    }
+    #[partial]
+    fn llvm_region(&mut self,body:Body<'_>)->Result<(),String>{
+        for s in body{
+            match s{
+                Statement::Assign(d,rv)=>match rv{
+                    Rvalue::Load(p)=>{self.llvm_place(&p)?;eprintln!("@load {}",d);}
+                    Rvalue::AddressOf(p)=>{self.llvm_place(&p)?;eprintln!("@addr {}",d);}
+                    Rvalue::VariantAt(p)=>{let c=self.llvm_place(&p)?;self.llvm_variant(d,c);}
+                    Rvalue::VariantOf(x)=>{let c=self.operand_ty(x)?;eprintln!("@local {:?}",x);self.llvm_variant(d,c);}
+                    Rvalue::Extract(x,v,i)=>{
+                        let c=self.operand_ty(x)?;let _=self.types.layout(c);
+                        let o=self.types.try_shape(c).and_then(|s|s.offset(v,i as u64)).unwrap_or(0);
+                        eprintln!("@extract {} {} {:?}",d,o,x);
+                    }
+                    Rvalue::Construct(t,v,args)=>{
+                        let c=self.resolve_ty(t)?;let _=self.types.layout(c);
+                        if let Some(shape)=self.types.try_shape(c){
+                            if let Some(tag)=shape.tag_of_variant(v){
+                                eprintln!("@tag {} {} {} {}",d,shape.tag().offset(),shape.tag().size(),tag);
+                            }
+                            for (i,x) in args.enumerate(){
+                                let off=shape.offset(v,i as u64).ok_or_else(||String::from("construct"))?;
+                                eprintln!("@field {} {} {:?}",d,off,x);
+                            }
+                        }else if let Some(x)=args.clone().next(){eprintln!("@field {} 0 {:?}",d,x);}
+                    }
+                    Rvalue::ThreadLocalPointer(x)=>{let k=self.interner.note_local(x);eprintln!("@tls {} {}_{}_{}",d,k.kind,k.id,k.extra);}
+                    Rvalue::Intrinsic(Intrinsic::SystemCall(sc),args)=>{let name=std::str::from_utf8(sc.name()).unwrap_or("");let id=self.interner.intern_syscall(name);eprintln!("@call {} {}_{}_0 {:?}",d,KIND_SYSCALL,id,args);}
+                    Rvalue::StaticPointer(x)=>{
+                        let k=if x==ItemId::input_bounds(){rt_key(RT_BOUNDS)}else{self.interner.note_static(x)};
+                        eprintln!("@symbol {} {}_{}_{} 0",d,k.kind,k.id,k.extra);
+                    }
+                    Rvalue::TablePointer(i)=>{
+                        let c=self.env.lookup(i).map_err(|_|String::from("table"))?;
+                        let k=self.interner.intern_table(c);
+                        eprintln!("@symbol {} {}_{}_0 {}",d,KIND_TABLE,k,TABLE_HEAD);
+                    }
+                    Rvalue::FunctionPointer(ref f)=>{
+                        let k=self.resolve_callee(f)?.ok_or_else(||String::from("indirect"))?;
+                        eprintln!("@symbol {} {}_{}_{} 0",d,k.kind,k.id,k.extra);
+                    }
+                    Rvalue::SizeOf(t)|Rvalue::AlignOf(t)=>{
+                        let c=self.resolve_ty(t)?;let l=self.types.layout(c).map_err(|_|String::from("size"))?;
+                        let n=if matches!(rv,Rvalue::SizeOf(_)){l.size()}else{l.align()};
+                        eprintln!("@lit {} {}",d,n);
+                    }
+                    Rvalue::Intrinsic(Intrinsic::Wide(op,_),args)=>{
+                        let c=self.home(d).ty;let _=self.types.layout(c);
+                        let shape=self.types.try_shape(c).ok_or_else(||String::from("tuple"))?;
+                        eprintln!("@wide {} {:?} {} {} {:?}",d,op,shape.offset(0,0).unwrap_or(0),shape.offset(0,1).unwrap_or(0),args);
+                    }
+                    _=>eprintln!("@set {} {:?}",d,rv)
+                }
+                Statement::Store(p,x)=>{self.llvm_place(&p)?;eprintln!("@store {:?}",x);}
+                Statement::Call(d,f,args)=>{
+                    if let Some(k)=self.resolve_callee(&f)? {eprintln!("@call {} {}_{}_{} {:?}",d,k.kind,k.id,k.extra,args);}
+                    else{eprintln!("@unknown");}
+                }
+                Statement::WithStorage(d,t,b)=>{
+                    let c=self.resolve_ty(t)?;let l=self.types.layout(c).map_err(|_|String::from("storage"))?;
+                    eprintln!("@slot {} {} {}",d,l.size(),l.align());self.llvm_region(b)?;
+                }
+                Statement::Block(b)=>{eprintln!("@block");self.llvm_region(b)?;eprintln!("@done");}
+                Statement::Loop(b)=>{eprintln!("@loop");self.llvm_region(b)?;eprintln!("@done");}
+                Statement::Cond(x,a,b)=>{eprintln!("@if {:?}",x);self.llvm_region(a)?;eprintln!("@else");self.llvm_region(b)?;eprintln!("@done");}
+                Statement::Switch(x,arms,other)=>{
+                    eprintln!("@switch {:?}",x);
+                    for a in arms{eprintln!("@case {:?}",a.keys);self.llvm_region(a.body)?;}
+                    eprintln!("@default");self.llvm_region(other)?;eprintln!("@done");
+                }
+                Statement::Exit(n)=>eprintln!("@exit {}",n),
+                Statement::Return(x)=>eprintln!("@ret {:?}",x),
+                Statement::Unreachable=>eprintln!("@trap"),
+                Statement::Abort(k)=>eprintln!("@abort {:?}",k),
+                Statement::Bulk(d,op,args)=>eprintln!("@bulk {} {:?} {:?}",d,op,args),
+                _=>eprintln!("@unknown")
+            }
+        }
+        Ok(())
+    }
+}
